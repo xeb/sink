@@ -60,6 +60,8 @@ BlueBubbles Server
 - **Proactive notifications**: Extracts follow-ups from conversations and sends reminder texts
 - **Threaded replies**: Notifications are sent as replies to the original message
 - **60-minute timeout**: Claude processes are killed after 60 minutes to prevent hangs
+- **BlueBubbles host failover**: `[bluebubbles] host` + `fallback_hosts` are probed in order (LAN DNS name → LAN IP → Tailscale DNS) at startup and after any polling failure (≤ once/30s); the first that answers `/api/v1/server/info` is used everywhere, including contacts. Logged as `BlueBubbles: now using …` (`src/bluebubbles_host.rs`)
+- **tmux server lives outside sink.service**: when sink has to create the `MASTER` session (i.e. start a tmux server), it does so via `systemd-run --user --scope`, so `systemctl --user restart sink` can't kill every tmux window (it did on 2026-11-02 — KillMode=control-group). If a server ever lands in sink's cgroup anyway (`systemd-cgls --user-unit sink.service` shows a `tmux` line), move it out *before* restarting: `busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' tmux-server-<PID>.scope fail 1 PIDs au 1 <PID> 0`
 
 ## Group Chat Behavior
 

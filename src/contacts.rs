@@ -9,7 +9,8 @@ use tracing::{debug, warn};
 /// personal account. Results are cached in-memory for the life of the process.
 pub struct ContactResolver {
     client: reqwest::Client,
-    base_url: Option<String>,
+    /// Kept (not a precomputed URL) so a re-resolved BlueBubbles host is picked up.
+    config: Config,
     password: String,
     cache: Mutex<HashMap<String, Option<String>>>,
 }
@@ -18,7 +19,7 @@ impl ContactResolver {
     pub fn new(config: &Config) -> Self {
         Self {
             client: reqwest::Client::new(),
-            base_url: config.contacts_url(),
+            config: config.clone(),
             password: config.contacts_password(),
             cache: Mutex::new(HashMap::new()),
         }
@@ -26,13 +27,13 @@ impl ContactResolver {
 
     /// Whether contact resolution is configured/enabled.
     pub fn enabled(&self) -> bool {
-        self.base_url.is_some()
+        self.config.contacts_url().is_some()
     }
 
     /// Resolve a handle to a display name. Returns None if disabled, the handle
     /// is empty/unknown, the contact isn't found, or the lookup fails.
     pub async fn resolve(&self, handle: &str) -> Option<String> {
-        let base = self.base_url.as_ref()?;
+        let base = self.config.contacts_url()?;
         if handle.is_empty() || handle == "unknown" {
             return None;
         }

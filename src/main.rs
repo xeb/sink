@@ -1,4 +1,5 @@
 mod attachments;
+mod bluebubbles_host;
 mod claude;
 mod commands;
 mod config;
@@ -320,6 +321,10 @@ async fn main() -> Result<()> {
     let mut message_count: u64 = 0;
     let mut gmail_auth_pending: Option<gmail::GmailAuthPending> = None;
 
+    // Find the BlueBubbles Mac before the first poll (LAN name → LAN IP → Tailscale).
+    bluebubbles_host::resolve(&config).await;
+    let reresolver = bluebubbles_host::Reresolver::new();
+
     while running.load(Ordering::SeqCst) {
         poll_interval.tick().await;
 
@@ -340,6 +345,8 @@ async fn main() -> Result<()> {
             }
             Err(e) => {
                 error!("Polling error: {}", e);
+                // The Mac may have moved (new DHCP lease, off-LAN): re-probe candidates.
+                reresolver.after_failure(&config).await;
                 continue;
             }
         }

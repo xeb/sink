@@ -118,6 +118,67 @@ pub async fn ensure_agent_window(config: &TmuxConfig, working_dir: &Path) -> Res
     run_startup_command(config).await
 }
 
+/// Argv that runs `tmux <args>` inside its own transient systemd user scope.
+fn scoped_tmux_argv<'a>(unit: &'a str, args: &[&'a str]) -> Vec<&'a str> {
+    let mut argv = vec![
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--unit",
+        unit,
+        "--description",
+        "tmux server started by sink",
+        "--",
+        "tmux",
+    ];
+    argv.extend_from_slice(args);
+    argv
+}
+
+/// `tmux new-session` here usually *starts the tmux server*, and a server forked
+/// from sink lands in sink.service's cgroup. systemd then kills it — and every
+/// window in it, not just sink's — on any `systemctl --user restart sink`
+/// (KillMode=control-group). That wiped all the MASTER windows on 2026-11-02.
+/// So start it via `systemd-run --scope`, which gives the server its own unit.
+/// Falls back to plain tmux (with a loud warning) if systemd-run is unusable.
+fn new_session_outside_sink_cgroup(args: &[&str]) -> std::io::Result<std::process::Output> {
+    let unit = format!(
+        "tmux-server-sink-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default()
+    );
+    match Command::new("systemd-run").args(scoped_tmux_argv(&unit, args)).output() {
+        Ok(out) if out.status.success() => {
+            info!("TMUX: started session {MASTER_SESSION} in its own scope {unit}.scope");
+            return Ok(out);
+        }
+        Ok(out) => {
+            // Don't retry if tmux itself ran and made the session.
+            let exists = Command::new("tmux")
+                .args(["has-session", "-t", "=MASTER"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if exists {
+                return Ok(out);
+            }
+            warn!(
+                "TMUX: systemd-run --scope failed ({}); starting tmux inside sink.service — \
+                 a sink restart will kill this tmux server",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(e) => warn!(
+            "TMUX: systemd-run unavailable ({e}); starting tmux inside sink.service — \
+             a sink restart will kill this tmux server"
+        ),
+    }
+    Command::new("tmux").args(args).output()
+}
+
 fn create_master_window(
     window_name: &str,
     working_dir: &str,
@@ -128,20 +189,23 @@ fn create_master_window(
         .output()
         .map_err(|e| format!("Failed to check tmux session {MASTER_SESSION}: {e}"))?;
 
-    let mut tmux = Command::new("tmux");
-    if session.status.success() {
-        tmux.args([
-            "new-window",
-            "-d",
-            "-t",
-            "MASTER:",
-            "-n",
-            window_name,
-            "-c",
-            working_dir,
-        ]);
+    let output = if session.status.success() {
+        Command::new("tmux")
+            .args([
+                "new-window",
+                "-d",
+                "-t",
+                "MASTER:",
+                "-n",
+                window_name,
+                "-c",
+                working_dir,
+                shell_command,
+            ])
+            .output()
+            .map_err(|e| format!("Failed to create tmux window {window_name}: {e}"))?
     } else {
-        tmux.args([
+        let args = [
             "new-session",
             "-d",
             "-s",
@@ -150,13 +214,11 @@ fn create_master_window(
             window_name,
             "-c",
             working_dir,
-        ]);
-    }
-
-    let output = tmux
-        .arg(shell_command)
-        .output()
-        .map_err(|e| format!("Failed to create tmux window {window_name}: {e}"))?;
+            shell_command,
+        ];
+        new_session_outside_sink_cgroup(&args)
+            .map_err(|e| format!("Failed to create tmux window {window_name}: {e}"))?
+    };
     if !output.status.success() {
         return Err(format!(
             "tmux window creation failed for {}: {}",
@@ -878,6 +940,15 @@ mod tests {
         assert_eq!(polls, IDLE_CONFIRM_POLLS + 2);
         assert_eq!(crate::extract_reply(&output, "test").unwrap(),
             "It is significantly better on chemical safety.\nThe full labor and sustainability analysis follows.");
+    }
+
+    #[test]
+    fn new_session_runs_in_its_own_scope() {
+        let argv = scoped_tmux_argv("tmux-server-sink-1", &["new-session", "-d", "-s", "MASTER"]);
+        assert_eq!(&argv[..3], &["--user", "--scope", "--quiet"]);
+        let dash = argv.iter().position(|a| *a == "--").unwrap();
+        assert_eq!(&argv[dash + 1..], &["tmux", "new-session", "-d", "-s", "MASTER"]);
+        assert!(argv.windows(2).any(|w| w == ["--unit", "tmux-server-sink-1"]));
     }
 
     #[test]

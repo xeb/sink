@@ -1,6 +1,7 @@
 use crate::error::{Result, SinkError};
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -27,9 +28,47 @@ pub struct Config {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct BlueBubblesConfig {
+    /// First choice: normally the Mac's LAN DNS name (e.g. `reasonable-excuse.local`).
     pub host: String,
+    /// Tried in order when `host` doesn't answer — normally the last-known LAN IP, then
+    /// the Tailscale DNS name. See `bluebubbles_host::resolve`.
+    #[serde(default)]
+    pub fallback_hosts: Vec<String>,
     pub port: u16,
     pub password: String,
+    /// The candidate that last answered. Shared by every clone of the loaded `Config`,
+    /// so re-resolving once re-points the poller, sender, attachments and contacts.
+    #[serde(skip)]
+    pub active_host: Arc<RwLock<Option<String>>>,
+}
+
+impl BlueBubblesConfig {
+    /// `host` followed by `fallback_hosts`, de-duplicated, in probe order.
+    pub fn candidate_hosts(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for h in std::iter::once(&self.host).chain(self.fallback_hosts.iter()) {
+            let h = h.trim();
+            if !h.is_empty() && !out.iter().any(|o| o == h) {
+                out.push(h.to_string());
+            }
+        }
+        out
+    }
+
+    /// The host requests should go to right now.
+    pub fn current_host(&self) -> String {
+        self.active_host
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| self.host.clone())
+    }
+
+    pub fn set_active_host(&self, host: &str) {
+        if let Ok(mut g) = self.active_host.write() {
+            *g = Some(host.to_string());
+        }
+    }
 }
 
 /// Read-only BlueBubbles instance used to resolve sender handles to contact names.
@@ -247,14 +286,15 @@ impl Config {
     }
 
     pub fn bluebubbles_url(&self) -> String {
-        format!("http://{}:{}", self.bluebubbles.host, self.bluebubbles.port)
+        format!("http://{}:{}", self.bluebubbles.current_host(), self.bluebubbles.port)
     }
 
     /// Base URL for the read-only contacts instance, if contact resolution is enabled.
-    /// Falls back to the main bluebubbles host when [contacts].host is omitted.
+    /// Falls back to the main bluebubbles host (as currently resolved) when
+    /// [contacts].host is omitted.
     pub fn contacts_url(&self) -> Option<String> {
         self.contacts.as_ref().filter(|c| c.enabled).map(|c| {
-            let host = c.host.clone().unwrap_or_else(|| self.bluebubbles.host.clone());
+            let host = c.host.clone().unwrap_or_else(|| self.bluebubbles.current_host());
             format!("http://{}:{}", host, c.port)
         })
     }
@@ -273,8 +313,10 @@ impl Default for Config {
         Config {
             bluebubbles: BlueBubblesConfig {
                 host: "localhost".to_string(),
+                fallback_hosts: Vec::new(),
                 port: 1234,
                 password: "changeme".to_string(),
+                active_host: Arc::default(),
             },
             claude: ClaudeConfig {
                 working_dir: PathBuf::from("."),

@@ -2,7 +2,10 @@
 # Copy to /etc/sink/config.toml and fill in your values
 
 [bluebubbles]
-host = "your-bluebubbles-host"  # Hostname or IP of BlueBubbles server
+host = "your-mac.local"          # First choice: the Mac's LAN DNS name
+# Tried in order when `host` doesn't answer (startup + after any polling failure):
+# typically the last-known LAN IP, then the Tailscale DNS name.
+fallback_hosts = ["192.168.1.50", "your-mac.your-tailnet.ts.net"]
 port = 1234                      # BlueBubbles port
 password = "your-password"       # BlueBubbles password
 
