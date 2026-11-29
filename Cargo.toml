@@ -21,3 +21,4 @@ urlencoding = "2"
 regex = "1"
 axum = "0.7"
 tower-http = { version = "0.5", features = ["cors"] }
+base64 = "0.22"

@@ -2,7 +2,7 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Json},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use serde::{Deserialize, Serialize};
@@ -13,24 +13,33 @@ use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info};
 
+use crate::acp::{AcpRuntime, LiveStatus, SharedLiveStatus};
 use crate::db::Database;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db_path: PathBuf,
+    pub live_status: SharedLiveStatus,
+    pub acp: Option<Arc<AcpRuntime>>,
 }
 
-pub async fn run_server(state: AppState, host: &str, port: u16) {
+pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let app = Router::new()
+    Router::new()
         .route("/", get(index_html))
         .route("/api/messages", get(list_messages))
+        .route("/api/status", get(get_status))
+        .route("/api/cancel", post(cancel_turn))
         .layer(cors)
-        .with_state(Arc::new(state));
+        .with_state(Arc::new(state))
+}
+
+pub async fn run_server(state: AppState, host: &str, port: u16) {
+    let app = build_router(state);
 
     let addr = format!("{}:{}", host, port);
     info!("Admin panel starting on http://{}", addr);
@@ -45,6 +54,65 @@ pub async fn run_server(state: AppState, host: &str, port: u16) {
 
     if let Err(e) = axum::serve(listener, app).await {
         error!("Web server error: {}", e);
+    }
+}
+
+#[derive(Serialize)]
+struct StatusResponse {
+    #[serde(flatten)]
+    status: LiveStatus,
+    server_time_ms: i64,
+    can_cancel: bool,
+}
+
+async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let status = match state.live_status.read() {
+        Ok(guard) => guard.clone(),
+        Err(_) => LiveStatus::new("unknown", None, "shared"),
+    };
+    let can_cancel = state.acp.is_some() && status.active_turn.is_some();
+    Json(StatusResponse {
+        status,
+        server_time_ms: chrono::Utc::now().timestamp_millis(),
+        can_cancel,
+    })
+}
+
+#[derive(Serialize)]
+struct CancelResponse {
+    cancelled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+async fn cancel_turn(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let Some(ref acp) = state.acp else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CancelResponse {
+                cancelled: false,
+                error: Some("Cancel is only supported in ACP mode".to_string()),
+            }),
+        );
+    };
+    match acp.cancel_active_turn().await {
+        Ok(cancelled) => (
+            StatusCode::OK,
+            Json(CancelResponse {
+                cancelled,
+                error: None,
+            }),
+        ),
+        Err(e) => {
+            error!("Web cancel_turn failed: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(CancelResponse {
+                    cancelled: false,
+                    error: Some(e.to_string()),
+                }),
+            )
+        }
     }
 }
 
@@ -262,6 +330,7 @@ const ADMIN_HTML: &str = r##"<!DOCTYPE html>
     --muted:  #69707D;
     --rule:   #E4E6EB;
     --signal: #0B84FF;
+    --ok:     #1E8E5A;
     --alert:  #C0392B;
     --hold:   #B07A12;
     --quiet:  #9AA1AC;
@@ -278,6 +347,7 @@ const ADMIN_HTML: &str = r##"<!DOCTYPE html>
       --muted:  #98A0AC;
       --rule:   #242B35;
       --signal: #3B9DFF;
+      --ok:     #34C77B;
       --alert:  #E5705F;
       --hold:   #D9A441;
       --quiet:  #6B7381;
@@ -315,9 +385,7 @@ const ADMIN_HTML: &str = r##"<!DOCTYPE html>
     letter-spacing: -0.02em;
     margin: 0;
   }
-  /* The daemon pipes iMessage into Claude; the arrow says so without a tagline. */
-  h1::after {
-    content: " ⟶ claude";
+  .backend-arrow {
     color: var(--quiet);
     font-weight: 400;
   }
@@ -340,6 +408,126 @@ const ADMIN_HTML: &str = r##"<!DOCTYPE html>
     cursor: pointer;
   }
   button.ghost:hover { color: var(--ink); border-color: var(--quiet); }
+
+  button.danger {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--alert);
+    background: none;
+    border: 1px solid color-mix(in srgb, var(--alert) 45%, var(--rule));
+    border-radius: 7px;
+    padding: 3px 10px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  button.danger:hover { background: color-mix(in srgb, var(--alert) 10%, transparent); }
+  button.danger:disabled { opacity: 0.5; cursor: default; }
+
+  /* ---- live status strip ----------------------------------------- */
+
+  .live {
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    background: var(--card);
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .live-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--quiet);
+    flex: 0 0 auto;
+  }
+  .live[data-state="idle"] .dot { background: var(--ok); }
+  .live[data-state="running"] .dot,
+  .live[data-state="compacting"] .dot,
+  .live[data-state="starting"] .dot,
+  .live[data-state="restarting"] .dot { background: var(--hold); }
+  .live[data-state="disconnected"] .dot,
+  .live[data-state="error"] .dot { background: var(--alert); }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .live[data-state="running"] .dot,
+    .live[data-state="compacting"] .dot {
+      animation: pulse 1.6s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+  }
+
+  .live-state { color: var(--ink); font-weight: 500; }
+  .live-sep { color: var(--rule); }
+  .live-model { color: var(--ink); }
+  .live-meta { margin-left: auto; color: var(--quiet); }
+
+  .ctx-bar {
+    display: inline-block;
+    width: 48px;
+    height: 5px;
+    border-radius: 99px;
+    background: var(--rule);
+    overflow: hidden;
+    vertical-align: middle;
+    margin-left: 4px;
+  }
+  .ctx-fill {
+    display: block;
+    height: 100%;
+    background: var(--signal);
+  }
+  .ctx-fill.warn { background: var(--hold); }
+
+  .live-turn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    border-top: 1px solid var(--rule);
+    margin-top: 9px;
+    padding-top: 9px;
+  }
+  .live-turn-who { color: var(--ink); font-weight: 500; }
+  .live-turn-text {
+    font-family: var(--sans);
+    font-size: 13px;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 420px;
+  }
+  .live-tool {
+    color: var(--hold);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 340px;
+  }
+  .live-turn-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .live-err {
+    border-top: 1px solid var(--rule);
+    margin-top: 8px;
+    padding-top: 8px;
+    color: var(--alert);
+    overflow-wrap: anywhere;
+  }
 
   /* ---- controls -------------------------------------------------- */
 
@@ -545,10 +733,17 @@ const ADMIN_HTML: &str = r##"<!DOCTYPE html>
 <div class="shell">
 
   <header>
-    <h1>sink</h1>
+    <h1>sink <span class="backend-arrow" id="backend-arrow">⟶ agent</span></h1>
     <span class="tally" id="tally">loading…</span>
     <button class="ghost" id="refresh">refresh</button>
   </header>
+
+  <section class="live" id="live" data-state="starting" aria-live="polite">
+    <div class="live-top">
+      <span class="dot" aria-hidden="true"></span>
+      <span class="live-state">checking status…</span>
+    </div>
+  </section>
 
   <div class="controls">
     <input id="search" type="search" placeholder="Search message text" autocomplete="off" aria-label="Search message text">
@@ -597,6 +792,132 @@ const $more   = document.getElementById('more');
 const $tally  = document.getElementById('tally');
 const $pills  = document.getElementById('pills');
 const $search = document.getElementById('search');
+const $live   = document.getElementById('live');
+const $arrow  = document.getElementById('backend-arrow');
+
+let prevLiveState = null;
+let prevTurnsCompleted = null;
+let statusTimer = null;
+
+function fmtTokens(n) {
+  if (n == null) return '';
+  if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+  return String(n);
+}
+
+function renderStatus(s) {
+  const backendLabel = s.backend === 'acp' ? 'agy acp' : s.backend;
+  $arrow.textContent = '⟶ ' + backendLabel;
+
+  const visualState = (!s.connected && s.backend === 'acp') ? 'disconnected' : (s.state || 'idle');
+  $live.dataset.state = visualState;
+
+  const parts = [];
+  let stateText = `${s.backend} · ${visualState}`;
+  if (s.active_turn && s.active_turn.started_at_ms) {
+    const elapsed = took(Math.max(0, (s.server_time_ms || Date.now()) - s.active_turn.started_at_ms));
+    if (elapsed) stateText += ` ${elapsed}`;
+  }
+  parts.push(`<span class="live-state">${esc(stateText)}</span>`);
+
+  const model = s.active_model || s.configured_model;
+  if (model) {
+    parts.push(`<span class="live-sep">·</span><span class="live-model">${esc(model)}</span>`);
+  }
+
+  if (s.context_used != null && s.context_size > 0) {
+    const pct = Math.min(100, Math.round((s.context_used * 100) / s.context_size));
+    const warn = pct >= 60 ? ' warn' : '';
+    parts.push(
+      `<span class="live-sep">·</span>` +
+      `<span>ctx ${esc(fmtTokens(s.context_used))}/${esc(fmtTokens(s.context_size))} (${pct}%)` +
+      `<span class="ctx-bar"><span class="ctx-fill${warn}" style="width:${pct}%"></span></span></span>`
+    );
+  }
+
+  const metaBits = [];
+  if (s.backend === 'acp') {
+    metaBits.push(`${s.turns_completed ?? 0} turns`);
+    if (s.restarts > 0) metaBits.push(`${s.restarts} restarts`);
+  } else if (s.session_mode) {
+    metaBits.push(s.session_mode);
+  }
+  if (s.started_at_ms) {
+    const up = took(Math.max(0, (s.server_time_ms || Date.now()) - s.started_at_ms));
+    if (up) metaBits.push('up ' + up);
+  }
+  const sidTitle = s.session_id ? ` title="session ${esc(s.session_id)}"` : '';
+  parts.push(`<span class="live-meta"${sidTitle}>${esc(metaBits.join(' · '))}</span>`);
+
+  let html = `<div class="live-top"><span class="dot" aria-hidden="true"></span>${parts.join('')}</div>`;
+
+  if (s.active_turn) {
+    const t = s.active_turn;
+    const who = t.sender_name || t.sender;
+    let activity = t.current_tool
+      ? `tool: ${t.current_tool}`
+      : (t.thinking ? 'thinking…' : 'responding…');
+    if (t.cancel_requested) activity = 'cancelling…';
+    const badges = [];
+    if (t.tool_calls_count > 0) badges.push(`${t.tool_calls_count} tool${t.tool_calls_count === 1 ? '' : 's'}`);
+    if (t.progress_notice_sent) badges.push('notice sent');
+    const cancelBtn = s.can_cancel
+      ? `<button class="danger" id="cancel-turn"${t.cancel_requested ? ' disabled' : ''}>${t.cancel_requested ? 'cancelling…' : 'cancel'}</button>`
+      : '';
+    html += `<div class="live-turn">` +
+      `<span class="live-turn-who">${esc(who)}</span>` +
+      `<span class="live-turn-text">${esc(t.preview)}</span>` +
+      `<span class="live-tool">${esc(activity)}</span>` +
+      `<span class="live-turn-right">${badges.length ? `<span>${esc(badges.join(' · '))}</span>` : ''}${cancelBtn}</span>` +
+      `</div>`;
+  } else if (s.last_error) {
+    html += `<div class="live-err">last error: ${esc(s.last_error)}</div>`;
+  }
+
+  $live.innerHTML = html;
+
+  const $cancel = document.getElementById('cancel-turn');
+  if ($cancel) {
+    $cancel.onclick = async () => {
+      $cancel.disabled = true;
+      $cancel.textContent = 'cancelling…';
+      try {
+        await fetch('/api/cancel', { method: 'POST' });
+      } catch (_) {}
+      pollStatus();
+    };
+  }
+}
+
+async function pollStatus() {
+  clearTimeout(statusTimer);
+  let nextMs = 5000;
+  try {
+    const resp = await fetch('/api/status');
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const s = await resp.json();
+    renderStatus(s);
+
+    const busy = s.state === 'running' || s.state === 'compacting' || s.state === 'starting' || s.state === 'restarting';
+    nextMs = busy ? 2000 : 5000;
+
+    // Auto-refresh message log when a turn finishes (only if no row is expanded).
+    const turnJustFinished =
+      (prevLiveState === 'running' && s.state !== 'running') ||
+      (prevTurnsCompleted != null && s.turns_completed > prevTurnsCompleted);
+    prevLiveState = s.state;
+    prevTurnsCompleted = s.turns_completed;
+    if (turnJustFinished && !$log.querySelector('.row.open')) {
+      load(true);
+    }
+  } catch (e) {
+    $live.dataset.state = 'disconnected';
+    $live.innerHTML = `<div class="live-top"><span class="dot" aria-hidden="true"></span>` +
+      `<span class="live-state">daemon unreachable</span><span class="live-meta">${esc(e.message)}</span></div>`;
+  }
+  statusTimer = setTimeout(pollStatus, nextMs);
+}
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
@@ -735,11 +1056,76 @@ $search.addEventListener('input', e => {
   timer = setTimeout(() => { search = e.target.value.trim(); load(true); }, 220);
 });
 
-document.getElementById('refresh').onclick = () => load(true);
+document.getElementById('refresh').onclick = () => { load(true); pollStatus(); };
 
 paint();
 load(true);
+pollStatus();
 </script>
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp::LiveStatus;
+    use std::sync::RwLock;
+
+    #[tokio::test]
+    async fn status_and_cancel_endpoints_work() {
+        let db_path = std::env::temp_dir().join(format!("sink-web-{}.db", uuid::Uuid::new_v4()));
+        let _ = Database::open(&db_path).unwrap();
+        let status = Arc::new(RwLock::new(LiveStatus::new(
+            "acp",
+            Some("gemini-4-neon-medium".to_string()),
+            "shared",
+        )));
+        {
+            let mut st = status.write().unwrap();
+            st.connected = true;
+            st.state = "idle".to_string();
+            st.active_model = Some("gemini-4-neon-medium".to_string());
+            st.context_used = Some(12345);
+            st.context_size = Some(1048576);
+        }
+        let app = build_router(AppState {
+            db_path: db_path.clone(),
+            live_status: status,
+            acp: None,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let resp: serde_json::Value = client
+            .get(format!("http://127.0.0.1:{port}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["backend"], "acp");
+        assert_eq!(resp["active_model"], "gemini-4-neon-medium");
+        assert_eq!(resp["context_used"], 12345);
+        assert_eq!(resp["can_cancel"], false);
+
+        let html = client
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("/api/status"));
+        assert!(html.contains("/api/cancel"));
+
+        server.abort();
+        let _ = std::fs::remove_file(&db_path);
+    }
+}

@@ -23,6 +23,9 @@ pub enum SinkError {
     #[error("Claude invocation failed: {0}")]
     Claude(String),
 
+    #[error("ACP error: {0}")]
+    Acp(String),
+
     #[error("Gemini API error: {0}")]
     Gemini(String),
 

@@ -1,3 +1,4 @@
+mod acp;
 mod attachments;
 mod bluebubbles_host;
 mod claude;
@@ -189,22 +190,58 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Determine execution mode (tmux vs Claude)
-    let use_tmux = config.tmux.is_some();
-    let tmux_config = config.tmux.as_ref().map(|t| TmuxConfig {
-        window: t.window.clone(),
-        restart_command: t.restart_command.clone(),
-        startup_command: t.startup_command.clone(),
-        fallback_command: t.fallback_command.clone(),
-        prompt: t.prompt.clone(),
-        timeout_secs: t.timeout_secs,
-        extended_timeout_secs: t.extended_timeout_secs,
-        capture_lines: t.capture_lines,
-        capture_interval_ms: t.capture_interval_ms,
-        fallback_active: Arc::new(AtomicBool::new(false)),
-    });
+    // Determine execution mode (ACP > tmux > Claude).
+    // Rolling back from ACP to tmux is a one-line config change: set `[acp] enabled = false`.
+    let acp_config = config.acp.as_ref().filter(|a| a.enabled).cloned();
+    let use_acp = acp_config.is_some();
+    let use_tmux = !use_acp && config.tmux.is_some();
+    let tmux_config = if use_tmux {
+        config.tmux.as_ref().map(|t| TmuxConfig {
+            window: t.window.clone(),
+            restart_command: t.restart_command.clone(),
+            startup_command: t.startup_command.clone(),
+            fallback_command: t.fallback_command.clone(),
+            prompt: t.prompt.clone(),
+            timeout_secs: t.timeout_secs,
+            extended_timeout_secs: t.extended_timeout_secs,
+            capture_lines: t.capture_lines,
+            capture_interval_ms: t.capture_interval_ms,
+            fallback_active: Arc::new(AtomicBool::new(false)),
+        })
+    } else {
+        None
+    };
 
-    if use_tmux {
+    let live_status: acp::SharedLiveStatus = Arc::new(std::sync::RwLock::new(
+        if let Some(ref ac) = acp_config {
+            acp::LiveStatus::new("acp", ac.model.clone(), &ac.session_mode)
+        } else if let Some(ref tc) = tmux_config {
+            let mut st = acp::LiveStatus::new("tmux", tc.restart_command.clone(), &tc.window);
+            st.active_model = tc.restart_command.clone();
+            st
+        } else {
+            acp::LiveStatus::new("claude", Some(config.claude.binary.clone()), "per_chat")
+        },
+    ));
+
+    let acp_runtime = if let Some(ref ac) = acp_config {
+        let working_dir = ac
+            .working_dir
+            .clone()
+            .unwrap_or_else(|| config.claude.working_dir.clone());
+        let runtime = acp::AcpRuntime::new(
+            ac.clone(),
+            working_dir.clone(),
+            config.database.path.clone(),
+            live_status.clone(),
+        );
+        info!(
+            "ACP mode enabled (binary: {}, model: {:?}, session_mode: {}, cwd: {:?})",
+            ac.binary, ac.model, ac.session_mode, working_dir
+        );
+        runtime.start().await?;
+        Some(runtime)
+    } else if use_tmux {
         info!("TMUX mode enabled, window: {}",
             tmux_config.as_ref().map(|c| c.window.as_str()).unwrap_or("?")
         );
@@ -225,9 +262,11 @@ async fn main() -> Result<()> {
                 })?;
             }
         }
+        None
     } else {
-        info!("Claude mode enabled (no [tmux] config section found)");
-    }
+        info!("Claude mode enabled (no active [acp] or [tmux] config section)");
+        None
+    };
 
     // Initialize components
     let poller = Poller::new(config.clone());
@@ -239,18 +278,46 @@ async fn main() -> Result<()> {
         info!("Contact name resolution enabled");
     }
 
-    // Set up signal handling for graceful shutdown
+    // Set up signal handling for graceful shutdown (SIGINT + SIGTERM)
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
 
     tokio::spawn(async move {
-        tokio::signal::ctrl_c().await.ok();
-        info!("Received shutdown signal");
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("Received SIGINT shutdown signal");
+                }
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    info!("Received SIGTERM shutdown signal");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.ok();
+            info!("Received shutdown signal");
+        }
         r.store(false, Ordering::SeqCst);
     });
 
     let reply_delivery_lock = Arc::new(tokio::sync::Mutex::new(()));
-    if let Some(tc) = tmux_config.clone() {
+    if use_acp {
+        tokio::spawn(recovery::run_outbox(
+            config.clone(),
+            running.clone(),
+            reply_delivery_lock.clone(),
+        ));
+    } else if let Some(tc) = tmux_config.clone() {
         tokio::spawn(recovery::run(
             config.clone(),
             tc,
@@ -303,6 +370,8 @@ async fn main() -> Result<()> {
         let web_config = config.web_server.clone().unwrap_or_default();
         let state = web::AppState {
             db_path: config.database.path.clone(),
+            live_status: live_status.clone(),
+            acp: acp_runtime.clone(),
         };
         let host = web_config.host.clone();
         let port = web_config.port;
@@ -595,10 +664,99 @@ async fn main() -> Result<()> {
         // contacts instance). Cached in-memory across messages.
         let from_name = contact_resolver.resolve(&msg.sender).await;
 
-        let mut tmux_reply_id = None;
+        let mut queued_reply_id = None;
+        let mut acp_completed_session: Option<String> = None;
+        let mut cancelled_by_operator = false;
 
-        // Execute command via tmux or Claude depending on configuration
-        let execution_result = if use_tmux {
+        // Execute command via ACP, tmux, or Claude depending on configuration
+        let execution_result = if let Some(ref rt) = acp_runtime {
+            let notice_secs = acp_config
+                .as_ref()
+                .map(|c| c.progress_notice_secs)
+                .unwrap_or(300);
+            let notice_chat = msg.chat_guid.clone();
+            let notice_sender = Sender::new(config.clone());
+
+            info!(
+                "ACP: Running turn (from={}, name={:?}, {} attachment(s), link={})",
+                msg.sender,
+                from_name,
+                attachment_paths.len(),
+                link.is_some()
+            );
+
+            match rt
+                .execute_turn(
+                    acp::PromptInput {
+                        chat_guid: &msg.chat_guid,
+                        sender: &msg.sender,
+                        sender_name: from_name.as_deref(),
+                        text: &msg.text,
+                        history: &history,
+                        attachment_paths: &attachment_paths,
+                        link: link.as_deref(),
+                    },
+                    move || async move {
+                        let notice = format!(
+                            "⏳ Still working on this — no response yet after {} seconds. I'll keep going and send the answer here as soon as it's ready.",
+                            notice_secs
+                        );
+                        if let Err(se) = notice_sender.send_with_retry(&notice_chat, &notice, 2).await {
+                            error!("Failed to send ACP progress notice: {}", se);
+                        }
+                    },
+                )
+                .await
+            {
+                Ok(res) => {
+                    info!(
+                        "ACP: Turn finished ({}, {} chars, tokens in={:?} out={:?} total={:?})",
+                        res.stop_reason,
+                        res.response_text.len(),
+                        res.input_tokens,
+                        res.output_tokens,
+                        res.total_tokens
+                    );
+                    let outbox_id = uuid::Uuid::new_v4().simple().to_string();
+                    if let Err(e) = recovery::register(
+                        &db,
+                        &outbox_id,
+                        recovery::ACP_OUTBOX_WINDOW,
+                        &msg.chat_guid,
+                        &batch_guids,
+                    ) {
+                        warn!("ACP: Could not register durable outbox entry ({}); sending directly", e);
+                    } else {
+                        queued_reply_id = Some(outbox_id);
+                    }
+                    acp_completed_session = Some(res.session_id.clone());
+                    Ok((res.response_text, Some(res.session_id)))
+                }
+                Err(acp::AcpPromptError::QuotaLimit(err_msg))
+                    if acp_config
+                        .as_ref()
+                        .and_then(|c| c.quota_fallback.as_deref())
+                        == Some("claude") =>
+                {
+                    warn!(
+                        "ACP quota limit reached ({}); falling back to Claude CLI",
+                        err_msg
+                    );
+                    let session_id = db.get_session_for_chat(&msg.chat_guid).ok().flatten();
+                    let prompt = invoker.build_prompt(&msg, &history, &attachment_paths);
+                    match invoker.invoke(&prompt, session_id.as_deref()).await {
+                        Ok(result) => Ok((result.response_text, result.session_id)),
+                        Err(e) => Err(format!("ACP quota hit and Claude fallback failed: {e}")),
+                    }
+                }
+                Err(acp::AcpPromptError::Cancelled) => {
+                    warn!("ACP turn cancelled by operator");
+                    cancelled_by_operator = true;
+                    Err("Cancelled from admin panel".to_string())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        } else if use_tmux {
             // TMUX MODE: Wrap message with unique ID and extract matching [REPLY-ID] from output
             if let Some(ref tc) = tmux_config {
                 debug!("Using TMUX mode for message: {}", msg.text);
@@ -628,7 +786,7 @@ async fn main() -> Result<()> {
                     }
                     continue;
                 }
-                tmux_reply_id = Some(id.clone());
+                queued_reply_id = Some(id.clone());
                 info!("TMUX: Sending wrapped command with ID: {} (from={}, name={:?}, {} attachment(s), link={})",
                     id, msg.sender, from_name, attachment_paths.len(), link.is_some());
 
@@ -698,7 +856,7 @@ async fn main() -> Result<()> {
             Ok((response_text, session_id_opt)) => {
                 info!("Message execution succeeded, response: {} chars", response_text.len());
                 // Store/track transcript (varies by mode)
-                let transcript_id: Option<i64> = if !use_tmux {
+                let transcript_id: Option<i64> = if !use_tmux && !use_acp {
                     // Store transcript only in Claude mode
                     let transcript = Transcript {
                         id: None,
@@ -735,13 +893,13 @@ async fn main() -> Result<()> {
                         }
                     }
                 } else {
-                    // TMUX mode: no transcript storage
+                    // TMUX / ACP modes: conversation persisted natively by agent
                     None
                 };
 
                 // Send response
                 info!("Sending response via iMessage: {} chars", response_text.len());
-                let send_result = if let Some(ref id) = tmux_reply_id {
+                let send_result = if let Some(ref id) = queued_reply_id {
                     recovery::deliver(
                         &config.database.path, id, Some(&response_text), &sender, &reply_delivery_lock,
                     ).await
@@ -750,7 +908,7 @@ async fn main() -> Result<()> {
                 };
                 match send_result {
                     Ok(response_guid) => {
-                        if tmux_reply_id.is_none() {
+                        if queued_reply_id.is_none() {
                             for guid in &batch_guids {
                                 if let Err(e) = db.mark_processed(
                                     guid,
@@ -760,9 +918,21 @@ async fn main() -> Result<()> {
                                     error!("Failed to mark as processed: {}", e);
                                 }
                             }
+                        } else if let Some(ref sid) = session_id_opt {
+                            for guid in &batch_guids {
+                                let _ = db.conn().execute(
+                                    "UPDATE messages SET session_id = ?1 WHERE guid = ?2",
+                                    rusqlite::params![sid, guid],
+                                );
+                            }
                         }
                         info!("Successfully processed and responded to message");
                         message_count += 1;
+
+                        // Auto-compact ACP session while idle after the reply has already gone out.
+                        if let (Some(ref rt), Some(ref sid)) = (&acp_runtime, &acp_completed_session) {
+                            rt.maybe_auto_compact(sid).await;
+                        }
 
                         // Every 4th message, check gmail auth (if not already pending)
                         if gmail::should_check(message_count) && gmail_auth_pending.is_none() {
@@ -855,7 +1025,7 @@ async fn main() -> Result<()> {
                     Err(e) => {
                         error!("Failed to send response: {}", e);
                         let reason = format!("Failed to send response: {}", e);
-                        if let Some(ref id) = tmux_reply_id {
+                        if let Some(ref id) = queued_reply_id {
                             if let Err(e) = recovery::defer(&db, id, &reason) {
                                 error!("Failed to defer reply delivery: {}", e);
                             }
@@ -870,9 +1040,13 @@ async fn main() -> Result<()> {
             Err(e) => {
                 error!("Command execution failed: {}", e);
 
-                if let Some(ref id) = tmux_reply_id {
+                if let Some(ref id) = queued_reply_id {
                     if let Err(err) = recovery::defer(&db, id, &e) {
                         error!("Failed to record pending late reply: {}", err);
+                    }
+                } else if cancelled_by_operator {
+                    for guid in &batch_guids {
+                        let _ = db.mark_failed(guid, &e);
                     }
                 } else {
                     // Send error response to user
@@ -896,7 +1070,7 @@ async fn main() -> Result<()> {
                         Err(send_err) => {
                             error!("Failed to send error response: {}", send_err);
                             let reason = format!(
-                                "Claude failed ({}), then sending the error notice also failed: {}",
+                                "Agent failed ({}), then sending the error notice also failed: {}",
                                 e, send_err
                             );
                             for guid in &batch_guids {
@@ -907,6 +1081,11 @@ async fn main() -> Result<()> {
                 }
             }
         }
+    }
+
+    if let Some(ref rt) = acp_runtime {
+        info!("Shutting down ACP runtime...");
+        rt.shutdown().await;
     }
 
     info!("Sink daemon shutting down");

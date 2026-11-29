@@ -32,6 +32,20 @@ path = "/var/lib/sink/messages.db"
 [context]
 message_history_count = 20  # Number of previous messages to include as context
 
+# Optional: talk directly to `agy acp` over stdio JSON-RPC 2.0 (takes precedence
+# over [tmux] when enabled = true). To roll back to [tmux], set enabled = false
+# and run `systemctl --user restart sink`.
+# [acp]
+# enabled = true
+# binary = "agy"                  # Or absolute path, e.g. "/path/to/agy"
+# args = ["acp", "--dangerously-skip-permissions"]
+# model = "gemini-4-neon-medium"  # Pinned via session/set_model after new & resume
+# session_mode = "shared"         # "shared" (1:1 with sink MASTER) or "per_chat"
+# progress_notice_secs = 300      # Send "Still working..." notice after this wait
+# turn_timeout_secs = 3600        # Hard turn timeout (sends session/cancel)
+# auto_compact_pct = 70           # Auto-run /compact while idle at >=70% context (0 = off)
+# quota_fallback = "claude"       # Optional: fall back to [claude] CLI on quota limit
+
 # Optional: inject messages into a persistent interactive agent in tmux.
 # When restart_command is set, sink respawns this pane at daemon startup unless
 # outstanding replies require preserving the existing agent and scrollback.

@@ -13,6 +13,7 @@ use tokio::time::{interval, Duration, MissedTickBehavior};
 use tracing::{error, info, warn};
 
 pub const CHECK_INTERVAL_SECS: u64 = 300;
+pub const ACP_OUTBOX_WINDOW: &str = "__acp__";
 pub type DeliveryLock = Arc<Mutex<()>>;
 
 pub fn init(conn: &Connection) -> Result<()> {
@@ -514,6 +515,32 @@ pub async fn run(config: Config, tmux: TmuxConfig, running: Arc<AtomicBool>, loc
         ticker.tick().await;
         if let Err(e) = check(&config, &tmux, &sender, &lock).await {
             error!("Late-reply recovery check failed; will retry: {}", e);
+        }
+    }
+}
+
+/// Retry durable outbound delivery for replies already produced by ACP whose
+/// initial BlueBubbles POST failed. Never touches tmux.
+pub async fn run_outbox(config: Config, running: Arc<AtomicBool>, lock: DeliveryLock) {
+    let sender = Sender::new(config.clone());
+    let mut ticker = interval(Duration::from_secs(CHECK_INTERVAL_SECS));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let outbox_cfg = TmuxConfig {
+        window: ACP_OUTBOX_WINDOW.to_string(),
+        ..TmuxConfig::default()
+    };
+    info!(
+        "ACP outbox delivery retry task started (every {}s)",
+        CHECK_INTERVAL_SECS
+    );
+    while running.load(Ordering::SeqCst) {
+        ticker.tick().await;
+        if let Err(e) = check_with_capture(&config, &outbox_cfg, &sender, &lock, || {
+            Err("ACP outbox entry missing saved response body".into())
+        })
+        .await
+        {
+            error!("ACP outbox retry check failed; will retry: {}", e);
         }
     }
 }

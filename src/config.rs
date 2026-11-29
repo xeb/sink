@@ -21,6 +21,8 @@ pub struct Config {
     #[serde(default)]
     pub tmux: Option<TmuxConfigSection>,
     #[serde(default)]
+    pub acp: Option<AcpConfigSection>,
+    #[serde(default)]
     pub gmail: Option<GmailConfig>,
     #[serde(default)]
     pub contacts: Option<ContactsConfig>,
@@ -276,6 +278,71 @@ fn default_tmux_poll_interval() -> u64 {
     200
 }
 
+/// Optional: talk directly to `agy acp` (or another ACP stdio agent) over
+/// JSON-RPC 2.0 instead of injecting keystrokes into a tmux window.
+/// Set `enabled = false` and restart `sink` to roll back immediately to `[tmux]`.
+#[derive(Debug, Deserialize, Clone)]
+pub struct AcpConfigSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_acp_binary")]
+    pub binary: String,
+    #[serde(default = "default_acp_args")]
+    pub args: Vec<String>,
+    /// Explicit model slug pinned via `session/set_model` after every `session/new`
+    /// and `session/resume` (e.g. `"gemini-4-neon-medium"`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Working directory for ACP sessions; defaults to `[claude].working_dir`.
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+    /// `"shared"` (default, 1:1 replacement for `sink MASTER`) or `"per_chat"`.
+    #[serde(default = "default_acp_session_mode")]
+    pub session_mode: String,
+    /// Seconds before sending the "Still working..." iMessage notice (default: 300).
+    #[serde(default = "default_acp_progress_notice_secs")]
+    pub progress_notice_secs: u64,
+    /// Hard per-turn timeout in seconds; sends `session/cancel` if exceeded (default: 3600).
+    #[serde(default = "default_acp_turn_timeout_secs")]
+    pub turn_timeout_secs: u64,
+    /// Auto-run `/compact` while idle once context usage reaches this percent (0 = disabled).
+    #[serde(default = "default_acp_auto_compact_pct")]
+    pub auto_compact_pct: u8,
+    /// Optional `--log-file` path passed to the ACP server.
+    #[serde(default)]
+    pub log_file: Option<PathBuf>,
+    /// Optional quota-limit fallback: `"claude"` invokes the `[claude]` CLI binary.
+    #[serde(default)]
+    pub quota_fallback: Option<String>,
+}
+
+fn default_acp_binary() -> String {
+    "agy".to_string()
+}
+
+fn default_acp_args() -> Vec<String> {
+    vec![
+        "acp".to_string(),
+        "--dangerously-skip-permissions".to_string(),
+    ]
+}
+
+fn default_acp_session_mode() -> String {
+    "shared".to_string()
+}
+
+fn default_acp_progress_notice_secs() -> u64 {
+    300
+}
+
+fn default_acp_turn_timeout_secs() -> u64 {
+    3600
+}
+
+fn default_acp_auto_compact_pct() -> u8 {
+    70
+}
+
 impl Config {
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
@@ -337,6 +404,7 @@ impl Default for Config {
             notifications: None,
             web_server: None,
             tmux: None,
+            acp: None,
             gmail: None,
             contacts: None,
         }

@@ -61,7 +61,8 @@ BlueBubbles Server
 - **Threaded replies**: Notifications are sent as replies to the original message
 - **60-minute timeout**: Claude processes are killed after 60 minutes to prevent hangs
 - **BlueBubbles host failover**: `[bluebubbles] host` + `fallback_hosts` are probed in order (LAN DNS name → LAN IP → Tailscale DNS) at startup and after any polling failure (≤ once/30s); the first that answers `/api/v1/server/info` is used everywhere, including contacts. Logged as `BlueBubbles: now using …` (`src/bluebubbles_host.rs`)
-- **tmux server lives outside sink.service**: when sink has to create the `MASTER` session (i.e. start a tmux server), it does so via `systemd-run --user --scope`, so `systemctl --user restart sink` can't kill every tmux window (it did on 2026-11-02 — KillMode=control-group). If a server ever lands in sink's cgroup anyway (`systemd-cgls --user-unit sink.service` shows a `tmux` line), move it out *before* restarting: `busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' tmux-server-<PID>.scope fail 1 PIDs au 1 <PID> 0`
+- **ACP backend (preferred, rollbackable)**: When `[acp] enabled = true` in `/etc/sink/config.toml`, Sink spawns `agy acp --dangerously-skip-permissions` over stdio JSON-RPC 2.0 instead of injecting keys into tmux (`src/acp.rs`). Sessions persist in `messages.db` (`acp_sessions`) and survive restarts via `session/resume`; `[acp].model` is re-pinned via `session/set_model` on every `session/new` and `session/resume`; image attachments are passed natively as ACP `image` blocks alongside `/tmp/sink/...` paths; `/compact` runs automatically while idle at `auto_compact_pct`. **Rollback to tmux:** set `enabled = false` under `[acp]` and run `systemctl --user restart sink`.
+- **tmux server lives outside sink.service**: when sink (in `[tmux]` mode) has to create the `MASTER` session (i.e. start a tmux server), it does so via `systemd-run --user --scope`, so `systemctl --user restart sink` can't kill every tmux window (it did on 2026-11-02 — KillMode=control-group). If a server ever lands in sink's cgroup anyway (`systemd-cgls --user-unit sink.service` shows a `tmux` line), move it out *before* restarting: `busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' tmux-server-<PID>.scope fail 1 PIDs au 1 <PID> 0`
 
 ## Group Chat Behavior
 
@@ -222,6 +223,7 @@ A single page on port 1111: a flat, reverse-chronological list of every inbound 
 outcome, and the reply that went back. Rewritten 2026-07-24 — the old Dashboard / Messages /
 Transcripts / Followups tabs are gone, along with their endpoints.
 
+- **Live status strip** — polls `GET /api/status` (2s while running, 5s while idle) to show backend (`acp` / `tmux` / `claude`), connection state, pinned model, context usage gauge, active sender/tool call, and a `cancel` button (`POST /api/cancel` → `session/cancel` in ACP mode).
 - **The list** — one row per inbound message: time, sender handle, text, outcome. A coloured edge
   runs down the left of the log so the health of the whole thing reads in one vertical scan.
 - **Click a row** — it expands in place to show Claude's reply and the round-trip time. Failed
@@ -230,9 +232,10 @@ Transcripts / Followups tabs are gone, along with their endpoints.
 - **Filter** — `all / replied / failed / waiting / ignored` pills (counts are whole-log totals,
   not page totals), plus substring search over message text.
 
-Only two routes exist: `GET /` and `GET /api/messages?limit&offset&status&q`. The reply text is
-resolved by a `LEFT JOIN` from `response_guid` back to the outbound row in the *same* table, so the
-panel never touches `transcripts.db` — sessions and cost data are deliberately not shown.
+Four routes exist: `GET /`, `GET /api/messages?limit&offset&status&q`, `GET /api/status`, and
+`POST /api/cancel`. The reply text is resolved by a `LEFT JOIN` from `response_guid` back to the
+outbound row in the *same* table, so the panel never touches `transcripts.db` — sessions and cost
+data are deliberately not shown.
 
 Access locally at `http://localhost:1111`, or remotely at **https://sink.xeb.ai** (Cloudflare
 tunnel → Access gate, `xebxeb@gmail.com` only; set up 2026-07-24).

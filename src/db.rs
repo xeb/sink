@@ -104,6 +104,18 @@ impl Database {
 
         crate::recovery::init(&self.conn)?;
 
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS acp_sessions (
+                session_key TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                working_dir TEXT NOT NULL,
+                model TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            "#,
+        )?;
+
         Ok(())
     }
 
@@ -345,5 +357,48 @@ impl Database {
             [],
         )?;
         Ok(count)
+    }
+
+    pub fn get_acp_session(&self, session_key: &str) -> Result<Option<String>> {
+        let sid: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT session_id FROM acp_sessions WHERE session_key = ?1",
+                [session_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(sid)
+    }
+
+    pub fn save_acp_session(
+        &self,
+        session_key: &str,
+        session_id: &str,
+        working_dir: &str,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            r#"
+            INSERT INTO acp_sessions (session_key, session_id, working_dir, model, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(session_key) DO UPDATE SET
+                session_id = excluded.session_id,
+                working_dir = excluded.working_dir,
+                model = excluded.model,
+                updated_at = excluded.updated_at
+            "#,
+            params![session_key, session_id, working_dir, model, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_acp_session(&self, session_key: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM acp_sessions WHERE session_key = ?1",
+            [session_key],
+        )?;
+        Ok(())
     }
 }
