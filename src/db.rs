@@ -42,6 +42,7 @@ impl Database {
         }
 
         let conn = Connection::open(path)?;
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
         let db = Database { conn };
         db.init()?;
         Ok(db)

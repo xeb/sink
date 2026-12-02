@@ -114,6 +114,8 @@ impl NotificationScheduler {
                         working_dir: self.config.claude.working_dir.to_string_lossy().to_string(),
                         duration_ms: result.duration_ms,
                         created_at: chrono::Utc::now().timestamp_millis(),
+                        backend: Some("claude".to_string()),
+                        ..Default::default()
                     };
 
                     if let Err(e) = transcripts_db.insert_transcript(&transcript) {

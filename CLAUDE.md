@@ -223,19 +223,19 @@ A single page on port 1111: a flat, reverse-chronological list of every inbound 
 outcome, and the reply that went back. Rewritten 2026-07-24 — the old Dashboard / Messages /
 Transcripts / Followups tabs are gone, along with their endpoints.
 
-- **Live status strip** — polls `GET /api/status` (2s while running, 5s while idle) to show backend (`acp` / `tmux` / `claude`), connection state, pinned model, context usage gauge, active sender/tool call, and a `cancel` button (`POST /api/cancel` → `session/cancel` in ACP mode).
-- **The list** — one row per inbound message: time, sender handle, text, outcome. A coloured edge
+- **Live status & execution trace** — polls `GET /api/status` (1.2s while running, 5s while idle) and `GET /api/active-execution` (whenever `detail_rev` changes) to show backend (`acp` / `tmux` / `claude`), connection state, pinned model, context usage gauge, active sender/activity, live streaming reply, and an expandable live execution panel (`Steps` with thoughts + expandable tool call inputs/outputs/durations/exit codes + pre-tool narration + plans, scribe-style `Trace` log, and `Prompt`) alongside a `cancel` button (`POST /api/cancel` → `session/cancel` in ACP mode).
+- **The list** — one row per inbound message: time, sender handle, text, execution summary badge (tool count + duration), outcome. A coloured edge
   runs down the left of the log so the health of the whole thing reads in one vertical scan.
-- **Click a row** — it expands in place to show Claude's reply and the round-trip time. Failed
+- **Click a row** — it expands in place to show the reply, round-trip time, execution metadata (backend, model, execution duration, tool count, token usage, context usage, stop reason, session ID), and the full persisted execution details loaded from `transcripts.db` via `GET /api/messages/:id/execution` (`Steps`, `Trace`, `Prompt`, and `Raw` for legacy stdout/stderr). In ACP mode, execution traces are checkpointed every 3s while running and finalized on completion, cancellation, timeout, or error. Failed
   messages show `error_reason`; ignored ones show `gemini_reason`; anything that failed before
   reason-tracking existed says so and points at `journalctl`.
 - **Filter** — `all / replied / failed / waiting / ignored` pills (counts are whole-log totals,
   not page totals), plus substring search over message text.
 
-Four routes exist: `GET /`, `GET /api/messages?limit&offset&status&q`, `GET /api/status`, and
-`POST /api/cancel`. The reply text is resolved by a `LEFT JOIN` from `response_guid` back to the
-outbound row in the *same* table, so the panel never touches `transcripts.db` — sessions and cost
-data are deliberately not shown.
+Six routes exist: `GET /`, `GET /api/messages?limit&offset&status&q`, `GET /api/messages/:id/execution`,
+`GET /api/status`, `GET /api/active-execution`, and `POST /api/cancel`. The reply text is resolved by a
+`LEFT JOIN` from `response_guid` back to the outbound row in `messages.db`, and full execution traces
+(thoughts, tool calls, inputs/outputs, prompts, token usage) are persisted in `transcripts.db`.
 
 Access locally at `http://localhost:1111`, or remotely at **https://sink.xeb.ai** (Cloudflare
 tunnel → Access gate, `xebxeb@gmail.com` only; set up 2026-07-24).

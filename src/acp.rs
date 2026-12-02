@@ -7,6 +7,10 @@
 use crate::config::AcpConfigSection;
 use crate::db::{Database, Message};
 use crate::error::{Result, SinkError};
+use crate::transcripts::{
+    cap_head_tail, cap_steps, ExecutionStep, PlanEntry, Transcript, TranscriptsDb,
+    MAX_EXECUTION_STEPS, THINKING_CAP, TOOL_INPUT_CAP, TOOL_OUTPUT_CAP,
+};
 use base64::Engine;
 use chrono::{Local, TimeZone, Utc};
 use regex::Regex;
@@ -31,6 +35,8 @@ const COMPACT_TIMEOUT_SECS: u64 = 180;
 const MAX_RECENT_TOOLS: usize = 8;
 const MAX_CONTEXT_MESSAGES: usize = 6;
 const MAX_CONTEXT_MSG_CHARS: usize = 600;
+const TOOL_SUMMARY_CAP: usize = 140;
+const CHECKPOINT_INTERVAL_SECS: u64 = 3;
 
 /// Appended to the ACP session system prompt via `_meta.antigravity.systemPrompt.append`.
 /// Keeps `~/p/master/CLAUDE.md` untouched for Alexa/Index/Intern tmux bridges while
@@ -69,18 +75,324 @@ pub struct ToolActivity {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveTurnStatus {
+    pub message_guid: String,
     pub chat_guid: String,
     pub sender: String,
     pub sender_name: Option<String>,
     pub preview: String,
     pub started_at_ms: i64,
     pub current_tool: Option<String>,
+    pub status_text: String,
     pub thinking: bool,
     pub tool_calls_count: u32,
     pub recent_tools: Vec<ToolActivity>,
     pub progress_notice_sent: bool,
     pub cancel_requested: bool,
+    pub detail_rev: u64,
+    pub thought_chars: usize,
+    pub reply_chars: usize,
 }
+
+/// Full in-flight execution state exposed live at `GET /api/active-execution`
+/// and checkpointed / finalized into `transcripts.db`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveExecution {
+    pub rev: u64,
+    pub message_guid: String,
+    pub batch_guids: Vec<String>,
+    pub chat_guid: String,
+    pub sender: String,
+    pub sender_name: Option<String>,
+    pub preview: String,
+    pub backend: String,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
+    pub started_at_ms: i64,
+    pub status_text: String,
+    pub thinking: String,
+    pub live_reply: String,
+    pub prompt_sent: String,
+    pub steps: Vec<ExecutionStep>,
+    pub tool_calls_count: u32,
+    pub context_used: Option<u64>,
+    pub context_size: Option<u64>,
+    pub progress_notice_sent: bool,
+    pub cancel_requested: bool,
+}
+
+impl ActiveExecution {
+    fn push_thought(&mut self, text: &str, now_ms: i64) {
+        if text.is_empty() {
+            return;
+        }
+        self.thinking.push_str(text);
+        if self.thinking.len() > THINKING_CAP + 64 * 1024 {
+            self.thinking = cap_head_tail(&self.thinking, THINKING_CAP);
+        }
+        if let Some(ExecutionStep::Thought { text: ref mut prev, .. }) = self.steps.last_mut() {
+            prev.push_str(text);
+            if prev.len() > THINKING_CAP / 2 {
+                *prev = cap_head_tail(prev, THINKING_CAP / 2);
+            }
+        } else {
+            self.steps.push(ExecutionStep::Thought {
+                text: text.to_string(),
+                ts_ms: now_ms,
+            });
+            self.maybe_trim_steps();
+        }
+        self.rev += 1;
+    }
+
+    fn flush_intermediate_reply(&mut self, now_ms: i64) {
+        if !self.live_reply.trim().is_empty() {
+            let text = std::mem::take(&mut self.live_reply).trim().to_string();
+            self.steps.push(ExecutionStep::Message {
+                text,
+                intermediate: true,
+                ts_ms: now_ms,
+            });
+            self.maybe_trim_steps();
+        } else {
+            self.live_reply.clear();
+        }
+    }
+
+    fn on_tool_call(
+        &mut self,
+        id: String,
+        name: String,
+        tool_kind: Option<String>,
+        title: Option<String>,
+        summary: Option<String>,
+        status: String,
+        input: Option<String>,
+        status_text: String,
+        trace_line: String,
+        now_ms: i64,
+    ) {
+        self.flush_intermediate_reply(now_ms);
+        if !self.thinking.is_empty() && !self.thinking.ends_with('\n') {
+            self.thinking.push('\n');
+        }
+        self.thinking.push_str(&trace_line);
+        if self.thinking.len() > THINKING_CAP + 64 * 1024 {
+            self.thinking = cap_head_tail(&self.thinking, THINKING_CAP);
+        }
+        self.steps.push(ExecutionStep::ToolCall {
+            id,
+            name,
+            tool_kind,
+            title,
+            summary,
+            status,
+            started_at_ms: now_ms,
+            finished_at_ms: None,
+            duration_ms: None,
+            input,
+            output: None,
+            exit_code: None,
+        });
+        self.maybe_trim_steps();
+        self.tool_calls_count += 1;
+        self.status_text = status_text;
+        self.rev += 1;
+    }
+
+    fn on_tool_call_update(
+        &mut self,
+        tool_id: &str,
+        fallback_name: Option<&str>,
+        new_status: Option<&str>,
+        new_title: Option<String>,
+        new_summary: Option<String>,
+        new_input: Option<String>,
+        new_output: Option<String>,
+        new_exit_code: Option<i64>,
+        now_ms: i64,
+    ) {
+        let mut newly_failed_name: Option<String> = None;
+        let mut failed_hint: Option<String> = None;
+
+        if let Some(ExecutionStep::ToolCall {
+            name,
+            title,
+            summary,
+            status,
+            started_at_ms,
+            finished_at_ms,
+            duration_ms,
+            input,
+            output,
+            exit_code,
+            ..
+        }) = self.steps.iter_mut().rev().find(|step| {
+            matches!(step, ExecutionStep::ToolCall { id, .. } if !tool_id.is_empty() && id == tool_id)
+        }) {
+            if let Some(t) = new_title {
+                if title.as_deref().map_or(true, |cur| cur.is_empty()) {
+                    *title = Some(t);
+                }
+            }
+            if let Some(s) = new_summary {
+                if summary.as_deref().map_or(true, |cur| cur.is_empty()) {
+                    *summary = Some(s);
+                }
+            }
+            if let Some(inp) = new_input {
+                if input.is_none() {
+                    *input = Some(inp);
+                }
+            }
+            if let Some(out) = new_output {
+                failed_hint = out.lines().find(|l| !l.trim().is_empty()).map(|l| truncate_chars(l.trim(), 120));
+                *output = Some(out);
+            }
+            if new_exit_code.is_some() {
+                *exit_code = new_exit_code;
+            }
+            if let Some(st) = new_status {
+                if !st.is_empty() {
+                    let was_failed = status == "failed";
+                    *status = st.to_string();
+                    if matches!(st, "completed" | "failed" | "cancelled") && finished_at_ms.is_none()
+                    {
+                        *finished_at_ms = Some(now_ms);
+                        *duration_ms = Some((now_ms - *started_at_ms).max(0));
+                    }
+                    if st == "failed" && !was_failed {
+                        newly_failed_name = Some(name.clone());
+                    }
+                }
+            }
+        } else if new_status == Some("failed") {
+            newly_failed_name = Some(fallback_name.unwrap_or("tool").to_string());
+        }
+
+        if let Some(failed_name) = newly_failed_name {
+            if !self.thinking.is_empty() && !self.thinking.ends_with('\n') {
+                self.thinking.push('\n');
+            }
+            match failed_hint {
+                Some(h) if !h.is_empty() => {
+                    self.thinking.push_str(&format!("  ✗ {failed_name} failed: {h}\n"));
+                }
+                _ => {
+                    self.thinking.push_str(&format!("  ✗ {failed_name} failed\n"));
+                }
+            }
+        }
+
+        self.rev += 1;
+    }
+
+    fn push_message_chunk(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.live_reply.push_str(text);
+        self.rev += 1;
+    }
+
+    fn on_plan(&mut self, entries: Vec<PlanEntry>, now_ms: i64) {
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(ExecutionStep::Plan { entries: ref mut cur, ts_ms }) = self.steps.last_mut() {
+            *cur = entries;
+            *ts_ms = now_ms;
+        } else {
+            self.steps.push(ExecutionStep::Plan { entries, ts_ms: now_ms });
+            self.maybe_trim_steps();
+        }
+        self.rev += 1;
+    }
+
+    fn active_in_progress_tool(&self) -> Option<(String, String)> {
+        self.steps.iter().rev().find_map(|step| match step {
+            ExecutionStep::ToolCall {
+                name,
+                summary,
+                title,
+                status,
+                ..
+            } if status == "in_progress" || status == "pending" => {
+                let detail = summary.as_deref().or(title.as_deref());
+                let label = match detail {
+                    Some(d) if !d.is_empty() => format!("{name}: {}", truncate_chars(d, 96)),
+                    _ => name.clone(),
+                };
+                let status_text = match detail {
+                    Some(d) if !d.is_empty() => format!("{}…", truncate_chars(d, TOOL_SUMMARY_CAP)),
+                    _ => format!("Running {name}…"),
+                };
+                Some((label, status_text))
+            }
+            _ => None,
+        })
+    }
+
+    fn maybe_trim_steps(&mut self) {
+        if self.steps.len() > MAX_EXECUTION_STEPS + 64 {
+            self.steps = cap_steps(&self.steps);
+        }
+    }
+
+    fn to_transcript(
+        &self,
+        working_dir: &Path,
+        raw_stdout: String,
+        stop_reason: Option<String>,
+        exit_code: i32,
+        input_tokens: Option<i64>,
+        output_tokens: Option<i64>,
+        thought_tokens: Option<i64>,
+        cached_read_tokens: Option<i64>,
+        total_tokens: Option<i64>,
+        duration_ms: i64,
+        error_text: Option<String>,
+    ) -> Transcript {
+        let capped_steps = cap_steps(&self.steps);
+        let steps_json = serde_json::to_string(&capped_steps).ok();
+        let thinking = if self.thinking.trim().is_empty() {
+            None
+        } else {
+            Some(cap_head_tail(&self.thinking, THINKING_CAP))
+        };
+        Transcript {
+            id: None,
+            message_guid: self.message_guid.clone(),
+            chat_guid: self.chat_guid.clone(),
+            session_id: self.session_id.clone(),
+            prompt_sent: self.prompt_sent.clone(),
+            raw_stdout,
+            raw_stderr: None,
+            exit_code,
+            messages_json: None,
+            tool_calls_json: None,
+            cost_usd: None,
+            input_tokens,
+            output_tokens,
+            claude_model: self.model.clone(),
+            working_dir: working_dir.to_string_lossy().to_string(),
+            duration_ms,
+            created_at: self.started_at_ms,
+            backend: Some(self.backend.clone()),
+            thinking,
+            steps_json,
+            stop_reason,
+            thought_tokens,
+            cached_read_tokens,
+            total_tokens,
+            context_used: self.context_used.map(|v| v as i64),
+            context_size: self.context_size.map(|v| v as i64),
+            error_text,
+            tool_calls_count: Some(self.tool_calls_count as i64),
+        }
+    }
+}
+
+pub type SharedActiveExecution = Arc<RwLock<Option<ActiveExecution>>>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveStatus {
@@ -135,6 +447,8 @@ pub type SharedLiveStatus = Arc<RwLock<LiveStatus>>;
 
 #[derive(Debug)]
 pub struct PromptInput<'a> {
+    pub message_guid: &'a str,
+    pub batch_guids: &'a [String],
     pub chat_guid: &'a str,
     pub sender: &'a str,
     pub sender_name: Option<&'a str>,
@@ -151,7 +465,11 @@ pub struct AcpTurnResult {
     pub stop_reason: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    pub thought_tokens: Option<i64>,
+    pub cached_read_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
+    pub duration_ms: i64,
+    pub transcript_id: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -281,6 +599,7 @@ impl AcpConn {
         cfg: &AcpConfigSection,
         working_dir: &Path,
         status: SharedLiveStatus,
+        active_execution: SharedActiveExecution,
     ) -> Result<Arc<Self>> {
         let mut cmd = Command::new(&cfg.binary);
         cmd.args(&cfg.args);
@@ -343,6 +662,7 @@ impl AcpConn {
         let r_turns = turns.clone();
         let r_alive = alive.clone();
         let r_status = status.clone();
+        let r_exec = active_execution.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -403,7 +723,7 @@ impl AcpConn {
 
                 // 3. Server notification
                 if msg.get("method").and_then(|v| v.as_str()) == Some("session/update") {
-                    handle_session_update(&msg, &r_turns, &r_status);
+                    handle_session_update(&msg, &r_turns, &r_status, &r_exec);
                 }
             }
 
@@ -590,10 +910,111 @@ fn build_server_request_reply(
     })
 }
 
+fn extract_tool_summary(update: &Value) -> Option<String> {
+    update
+        .pointer("/args/toolSummary")
+        .and_then(Value::as_str)
+        .or_else(|| update.pointer("/rawInput/toolSummary").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, TOOL_SUMMARY_CAP))
+}
+
+fn format_tool_status_and_trace(
+    name: &str,
+    summary: Option<&str>,
+    title: Option<&str>,
+) -> (String, String) {
+    let detail = summary
+        .filter(|s| !s.is_empty())
+        .or_else(|| title.filter(|s| !s.is_empty()));
+    match detail {
+        Some(d) => {
+            let short = truncate_chars(d, TOOL_SUMMARY_CAP);
+            (format!("{short}…"), format!("• {name}: {short}\n"))
+        }
+        None => (format!("Running {name}…"), format!("• {name}\n")),
+    }
+}
+
+fn extract_tool_input(update: &Value) -> Option<String> {
+    let val = update
+        .get("rawInput")
+        .filter(|v| !v.is_null())
+        .or_else(|| update.get("args").filter(|v| !v.is_null()))?;
+    if let Some(obj) = val.as_object() {
+        if obj.is_empty() {
+            return None;
+        }
+    }
+    let formatted = match val.as_str() {
+        Some(s) => s.to_string(),
+        None => serde_json::to_string_pretty(val).ok()?,
+    };
+    if formatted.trim().is_empty() {
+        return None;
+    }
+    Some(cap_head_tail(&formatted, TOOL_INPUT_CAP))
+}
+
+fn extract_tool_output(update: &Value) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(arr) = update.get("content").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(text) = item
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("text").and_then(Value::as_str))
+            {
+                if !text.trim().is_empty() {
+                    parts.push(text.to_string());
+                }
+            } else if item.get("type").and_then(Value::as_str) == Some("diff") {
+                let path = item.get("path").and_then(Value::as_str).unwrap_or("file");
+                parts.push(format!("[diff: {path}]"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(raw) = update.get("rawOutput").filter(|v| !v.is_null()) {
+            if let Some(s) = raw.as_str() {
+                if !s.trim().is_empty() {
+                    parts.push(s.to_string());
+                }
+            } else if let Some(s) = raw.get("output").and_then(Value::as_str) {
+                if !s.trim().is_empty() {
+                    parts.push(s.to_string());
+                }
+            } else if let Some(s) = raw.get("error").and_then(Value::as_str) {
+                if !s.trim().is_empty() {
+                    parts.push(s.to_string());
+                }
+            } else if let Ok(pretty) = serde_json::to_string_pretty(raw) {
+                if !pretty.trim().is_empty() && pretty.trim() != "{}" {
+                    parts.push(pretty);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("\n");
+    Some(cap_head_tail(&joined, TOOL_OUTPUT_CAP))
+}
+
+fn extract_exit_code(update: &Value) -> Option<i64> {
+    update
+        .pointer("/rawOutput/exit_code")
+        .and_then(Value::as_i64)
+        .or_else(|| update.pointer("/rawOutput/exitCode").and_then(Value::as_i64))
+}
+
 fn handle_session_update(
     msg: &Value,
     turns: &Arc<std::sync::Mutex<HashMap<String, TurnAccumulator>>>,
     status: &SharedLiveStatus,
+    active_execution: &SharedActiveExecution,
 ) {
     let Some(params) = msg.get("params") else {
         return;
@@ -608,31 +1029,83 @@ fn handle_session_update(
     let Some(kind) = update.get("sessionUpdate").and_then(|v| v.as_str()) else {
         return;
     };
+    let now_ms = chrono::Utc::now().timestamp_millis();
 
     match kind {
         "agent_message_chunk" => {
-            if let Some(text) = update
+            let is_text = update
+                .pointer("/content/type")
+                .and_then(Value::as_str)
+                .map_or(true, |t| t == "text");
+            if is_text {
+                if let Some(text) = update
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(|t| t.as_str())
+                {
+                    if let Ok(mut map) = turns.lock() {
+                        if let Some(acc) = map.get_mut(session_id) {
+                            acc.push_text(text);
+                        }
+                    }
+                    let mut rev_reply: Option<(u64, usize)> = None;
+                    if let Ok(mut guard) = active_execution.write() {
+                        if let Some(ref mut exec) = *guard {
+                            if exec.session_id.as_deref() == Some(session_id) {
+                                exec.push_message_chunk(text);
+                                if !exec.cancel_requested && exec.active_in_progress_tool().is_none() {
+                                    exec.status_text = "Responding…".to_string();
+                                }
+                                rev_reply = Some((exec.rev, exec.live_reply.len()));
+                            }
+                        }
+                    }
+                    if let Ok(mut st) = status.write() {
+                        if let Some(ref mut turn) = st.active_turn {
+                            turn.thinking = false;
+                            if !turn.cancel_requested && turn.current_tool.is_none() {
+                                turn.status_text = "Responding…".to_string();
+                            }
+                            if let Some((rev, reply_len)) = rev_reply {
+                                turn.detail_rev = rev;
+                                turn.reply_chars = reply_len;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "agent_thought_chunk" => {
+            let text = update
                 .get("content")
                 .and_then(|c| c.get("text"))
                 .and_then(|t| t.as_str())
-            {
-                if let Ok(mut map) = turns.lock() {
-                    if let Some(acc) = map.get_mut(session_id) {
-                        acc.push_text(text);
+                .unwrap_or("");
+            let mut rev_thought: Option<(u64, usize)> = None;
+            if !text.is_empty() {
+                if let Ok(mut guard) = active_execution.write() {
+                    if let Some(ref mut exec) = *guard {
+                        if exec.session_id.as_deref() == Some(session_id) {
+                            exec.push_thought(text, now_ms);
+                            if !exec.cancel_requested && exec.active_in_progress_tool().is_none() {
+                                exec.status_text = "Thinking…".to_string();
+                            }
+                            rev_thought = Some((exec.rev, exec.thinking.len()));
+                        }
                     }
                 }
             }
             if let Ok(mut st) = status.write() {
                 if let Some(ref mut turn) = st.active_turn {
-                    turn.thinking = false;
-                }
-            }
-        }
-        "agent_thought_chunk" => {
-            if let Ok(mut st) = status.write() {
-                if let Some(ref mut turn) = st.active_turn {
                     if turn.current_tool.is_none() {
                         turn.thinking = true;
+                        if !turn.cancel_requested {
+                            turn.status_text = "Thinking…".to_string();
+                        }
+                    }
+                    if let Some((rev, thought_len)) = rev_thought {
+                        turn.detail_rev = rev;
+                        turn.thought_chars = thought_len;
                     }
                 }
             }
@@ -651,34 +1124,77 @@ fn handle_session_update(
             let name = update
                 .get("name")
                 .and_then(|v| v.as_str())
+                .or_else(|| update.get("kind").and_then(|v| v.as_str()))
                 .unwrap_or("tool")
                 .to_string();
+            let tool_kind = update
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(String::from);
             let title = update
                 .get("title")
                 .and_then(|v| v.as_str())
-                .map(|s| truncate_chars(s, 96));
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, 200));
+            let summary = extract_tool_summary(update);
             let tool_status = update
                 .get("status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("in_progress")
                 .to_string();
-            let tool_label = match &title {
+            let input = extract_tool_input(update);
+            let (status_text, trace_line) =
+                format_tool_status_and_trace(&name, summary.as_deref(), title.as_deref());
+            let short_title = summary
+                .as_deref()
+                .or(title.as_deref())
+                .map(|s| truncate_chars(s, 96));
+            let tool_label = match &short_title {
                 Some(t) if !t.is_empty() => format!("{name}: {t}"),
                 _ => name.clone(),
             };
             debug!("ACP tool_call [{}]: {}", session_id, tool_label);
+
+            let mut rev_thought: Option<(u64, usize)> = None;
+            if let Ok(mut guard) = active_execution.write() {
+                if let Some(ref mut exec) = *guard {
+                    if exec.session_id.as_deref() == Some(session_id) {
+                        exec.on_tool_call(
+                            tool_id.clone(),
+                            name.clone(),
+                            tool_kind,
+                            title,
+                            summary,
+                            tool_status.clone(),
+                            input,
+                            status_text.clone(),
+                            trace_line,
+                            now_ms,
+                        );
+                        rev_thought = Some((exec.rev, exec.thinking.len()));
+                    }
+                }
+            }
             if let Ok(mut st) = status.write() {
                 if let Some(ref mut turn) = st.active_turn {
                     turn.thinking = false;
                     turn.tool_calls_count += 1;
                     turn.current_tool = Some(tool_label);
+                    if !turn.cancel_requested {
+                        turn.status_text = status_text;
+                    }
+                    if let Some((rev, thought_len)) = rev_thought {
+                        turn.detail_rev = rev;
+                        turn.thought_chars = thought_len;
+                    }
                     if turn.recent_tools.len() >= MAX_RECENT_TOOLS {
                         turn.recent_tools.remove(0);
                     }
                     turn.recent_tools.push(ToolActivity {
                         id: tool_id,
                         name,
-                        title,
+                        title: short_title,
                         status: tool_status,
                     });
                 }
@@ -689,20 +1205,116 @@ fn handle_session_update(
                 .get("toolCallId")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let tool_status = update
-                .get("status")
+            let fallback_name = update.get("name").and_then(|v| v.as_str());
+            let tool_status = update.get("status").and_then(|v| v.as_str());
+            let new_title = update
+                .get("title")
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(s, 200));
+            let new_summary = extract_tool_summary(update);
+            let new_input = extract_tool_input(update);
+            let new_output = extract_tool_output(update);
+            let new_exit_code = extract_exit_code(update);
+
+            let mut remaining_tool: Option<(String, String)> = None;
+            let mut rev_thought: Option<(u64, usize)> = None;
+            if let Ok(mut guard) = active_execution.write() {
+                if let Some(ref mut exec) = *guard {
+                    if exec.session_id.as_deref() == Some(session_id) {
+                        exec.on_tool_call_update(
+                            tool_id,
+                            fallback_name,
+                            tool_status,
+                            new_title,
+                            new_summary,
+                            new_input,
+                            new_output,
+                            new_exit_code,
+                            now_ms,
+                        );
+                        remaining_tool = exec.active_in_progress_tool();
+                        if !exec.cancel_requested {
+                            if let Some((_, ref s)) = remaining_tool {
+                                exec.status_text = s.clone();
+                            } else if matches!(
+                                tool_status,
+                                Some("completed" | "failed" | "cancelled")
+                            ) {
+                                exec.status_text = "Thinking…".to_string();
+                            }
+                        }
+                        rev_thought = Some((exec.rev, exec.thinking.len()));
+                    }
+                }
+            }
             if let Ok(mut st) = status.write() {
                 if let Some(ref mut turn) = st.active_turn {
                     if let Some(entry) = turn.recent_tools.iter_mut().rev().find(|t| t.id == tool_id)
                     {
-                        if !tool_status.is_empty() {
-                            entry.status = tool_status.to_string();
+                        if let Some(ts) = tool_status {
+                            if !ts.is_empty() {
+                                entry.status = ts.to_string();
+                            }
                         }
                     }
-                    if matches!(tool_status, "completed" | "failed" | "cancelled") {
-                        turn.current_tool = None;
+                    if matches!(tool_status, Some("completed" | "failed" | "cancelled")) {
+                        if let Some((label, status_text)) = remaining_tool {
+                            turn.current_tool = Some(label);
+                            if !turn.cancel_requested {
+                                turn.status_text = status_text;
+                            }
+                        } else {
+                            turn.current_tool = None;
+                            if !turn.cancel_requested {
+                                turn.status_text = "Thinking…".to_string();
+                            }
+                        }
+                    }
+                    if let Some((rev, thought_len)) = rev_thought {
+                        turn.detail_rev = rev;
+                        turn.thought_chars = thought_len;
+                    }
+                }
+            }
+        }
+        "plan" => {
+            if let Some(arr) = update.get("entries").and_then(Value::as_array) {
+                let entries: Vec<PlanEntry> = arr
+                    .iter()
+                    .filter_map(|e| {
+                        let content = e.get("content").and_then(Value::as_str)?.trim();
+                        if content.is_empty() {
+                            return None;
+                        }
+                        let status = e
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_string();
+                        Some(PlanEntry {
+                            content: content.to_string(),
+                            status,
+                        })
+                    })
+                    .collect();
+                if !entries.is_empty() {
+                    let mut new_rev: Option<u64> = None;
+                    if let Ok(mut guard) = active_execution.write() {
+                        if let Some(ref mut exec) = *guard {
+                            if exec.session_id.as_deref() == Some(session_id) {
+                                exec.on_plan(entries, now_ms);
+                                new_rev = Some(exec.rev);
+                            }
+                        }
+                    }
+                    if let Some(rev) = new_rev {
+                        if let Ok(mut st) = status.write() {
+                            if let Some(ref mut turn) = st.active_turn {
+                                turn.detail_rev = rev;
+                            }
+                        }
                     }
                 }
             }
@@ -716,6 +1328,19 @@ fn handle_session_update(
                 }
                 if let Some(s) = size {
                     st.context_size = Some(s);
+                }
+            }
+            if let Ok(mut guard) = active_execution.write() {
+                if let Some(ref mut exec) = *guard {
+                    if exec.session_id.as_deref() == Some(session_id) {
+                        if let Some(u) = used {
+                            exec.context_used = Some(u);
+                        }
+                        if let Some(s) = size {
+                            exec.context_size = Some(s);
+                        }
+                        exec.rev += 1;
+                    }
                 }
             }
         }
@@ -737,7 +1362,12 @@ fn handle_session_update(
                         _ => m.to_string(),
                     };
                     if let Ok(mut st) = status.write() {
-                        st.active_model = Some(combined);
+                        st.active_model = Some(combined.clone());
+                    }
+                    if let Ok(mut guard) = active_execution.write() {
+                        if let Some(ref mut exec) = *guard {
+                            exec.model = Some(combined);
+                        }
                     }
                 }
             }
@@ -877,12 +1507,14 @@ fn system_prompt_meta() -> Value {
 }
 
 /// Long-lived ACP runtime managing subprocess supervision, session persistence,
-/// model pinning, live web status, cancellation, and auto-compaction.
+/// model pinning, live web status, live execution tracing, cancellation, and auto-compaction.
 pub struct AcpRuntime {
     config: AcpConfigSection,
     working_dir: PathBuf,
     db_path: PathBuf,
+    transcripts_db_path: PathBuf,
     status: SharedLiveStatus,
+    active_execution: SharedActiveExecution,
     conn: AsyncRwLock<Option<Arc<AcpConn>>>,
     loaded_sessions: Mutex<HashMap<String, String>>,
     turn_lock: Mutex<()>,
@@ -893,13 +1525,17 @@ impl AcpRuntime {
         config: AcpConfigSection,
         working_dir: PathBuf,
         db_path: PathBuf,
+        transcripts_db_path: PathBuf,
         status: SharedLiveStatus,
+        active_execution: SharedActiveExecution,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
             working_dir,
             db_path,
+            transcripts_db_path,
             status,
+            active_execution,
             conn: AsyncRwLock::new(None),
             loaded_sessions: Mutex::new(HashMap::new()),
             turn_lock: Mutex::new(()),
@@ -943,8 +1579,16 @@ impl AcpRuntime {
                 return Ok(false);
             };
             turn.cancel_requested = true;
+            turn.status_text = "Cancelling…".to_string();
             st.session_id.clone()
         };
+        if let Ok(mut guard) = self.active_execution.write() {
+            if let Some(ref mut exec) = *guard {
+                exec.cancel_requested = true;
+                exec.status_text = "Cancelling…".to_string();
+                exec.rev += 1;
+            }
+        }
         let Some(sid) = sid else {
             return Ok(false);
         };
@@ -959,8 +1603,71 @@ impl AcpRuntime {
         Ok(true)
     }
 
-    /// Execute one iMessage prompt turn with progress notice, hard timeout, and
-    /// automatic reconnect if the subprocess died while idle.
+    async fn persist_final_execution(
+        &self,
+        checkpoint_id: &Arc<tokio::sync::Mutex<Option<i64>>>,
+        raw_stdout: String,
+        stop_reason: Option<String>,
+        exit_code: i32,
+        input_tokens: Option<i64>,
+        output_tokens: Option<i64>,
+        thought_tokens: Option<i64>,
+        cached_read_tokens: Option<i64>,
+        total_tokens: Option<i64>,
+        duration_ms: i64,
+        error_text: Option<String>,
+    ) -> Option<i64> {
+        let snapshot = self
+            .active_execution
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(exec) = snapshot else {
+            return None;
+        };
+        if exec.message_guid.is_empty() {
+            return None;
+        }
+        let transcript = exec.to_transcript(
+            &self.working_dir,
+            raw_stdout,
+            stop_reason,
+            exit_code,
+            input_tokens,
+            output_tokens,
+            thought_tokens,
+            cached_read_tokens,
+            total_tokens,
+            duration_ms,
+            error_text,
+        );
+        let batch_guids = exec.batch_guids.clone();
+        let path = self.transcripts_db_path.clone();
+        let mut id_guard = checkpoint_id.lock().await;
+        let existing_id = *id_guard;
+        let saved = tokio::task::spawn_blocking(move || {
+            let db = TranscriptsDb::open(&path)?;
+            db.upsert_transcript(existing_id, &transcript, &batch_guids)
+        })
+        .await;
+        match saved {
+            Ok(Ok(id)) => {
+                *id_guard = Some(id);
+                Some(id)
+            }
+            Ok(Err(e)) => {
+                warn!("ACP: failed to persist execution transcript: {}", e);
+                existing_id
+            }
+            Err(e) => {
+                warn!("ACP: execution transcript task failed: {}", e);
+                existing_id
+            }
+        }
+    }
+
+    /// Execute one iMessage prompt turn with progress notice, hard timeout, live
+    /// execution streaming + checkpointing, and automatic reconnect if idle-dead.
     pub async fn execute_turn<F, Fut>(
         &self,
         input: PromptInput<'_>,
@@ -988,31 +1695,91 @@ impl AcpRuntime {
             .map_err(|e| AcpPromptError::Other(e.to_string()))?;
 
         let blocks = build_prompt_blocks(&input);
+        let inline_images = blocks.len().saturating_sub(1);
+        let mut prompt_sent = blocks
+            .first()
+            .and_then(|b| b.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if inline_images > 0 {
+            prompt_sent.push_str(&format!(
+                "\n\n[+ {} inline image block{} attached]",
+                inline_images,
+                if inline_images == 1 { "" } else { "s" }
+            ));
+        }
+
         let started_at_ms = chrono::Utc::now().timestamp_millis();
+        let preview = truncate_chars(
+            if input.text.trim().is_empty() {
+                "(attachment/link)"
+            } else {
+                input.text
+            },
+            120,
+        );
+
+        let (active_model, ctx_used, ctx_size) = self
+            .status
+            .read()
+            .ok()
+            .map(|st| {
+                (
+                    st.active_model.clone().or_else(|| st.configured_model.clone()),
+                    st.context_used,
+                    st.context_size,
+                )
+            })
+            .unwrap_or((self.config.model.clone(), None, None));
+
+        if let Ok(mut guard) = self.active_execution.write() {
+            *guard = Some(ActiveExecution {
+                rev: 1,
+                message_guid: input.message_guid.to_string(),
+                batch_guids: input.batch_guids.to_vec(),
+                chat_guid: input.chat_guid.to_string(),
+                sender: input.sender.to_string(),
+                sender_name: input.sender_name.map(String::from),
+                preview: preview.clone(),
+                backend: "acp".to_string(),
+                model: active_model,
+                session_id: Some(session_id.clone()),
+                started_at_ms,
+                status_text: "Thinking…".to_string(),
+                thinking: String::new(),
+                live_reply: String::new(),
+                prompt_sent,
+                steps: Vec::new(),
+                tool_calls_count: 0,
+                context_used: ctx_used,
+                context_size: ctx_size,
+                progress_notice_sent: false,
+                cancel_requested: false,
+            });
+        }
 
         if let Ok(mut st) = self.status.write() {
             st.state = "running".to_string();
             st.session_id = Some(session_id.clone());
             st.last_error = None;
             st.active_turn = Some(ActiveTurnStatus {
+                message_guid: input.message_guid.to_string(),
                 chat_guid: input.chat_guid.to_string(),
                 sender: input.sender.to_string(),
                 sender_name: input.sender_name.map(String::from),
-                preview: truncate_chars(
-                    if input.text.trim().is_empty() {
-                        "(attachment/link)"
-                    } else {
-                        input.text
-                    },
-                    120,
-                ),
+                preview,
                 started_at_ms,
                 current_tool: None,
+                status_text: "Thinking…".to_string(),
                 thinking: true,
                 tool_calls_count: 0,
                 recent_tools: Vec::new(),
                 progress_notice_sent: false,
                 cancel_requested: false,
+                detail_rev: 1,
+                thought_chars: 0,
+                reply_chars: 0,
             });
         }
 
@@ -1036,14 +1803,55 @@ impl AcpRuntime {
                     "ACP: transport error before prompt send ({}); respawning and retrying once",
                     e.message
                 );
-                let fresh_conn = self
-                    .connect_fresh(true)
-                    .await
-                    .map_err(|err| AcpPromptError::Other(err.to_string()))?;
-                let fresh_sid = self
-                    .ensure_session(&fresh_conn, &session_key)
-                    .await
-                    .map_err(|err| AcpPromptError::Other(err.to_string()))?;
+                let fresh_conn = match self.connect_fresh(true).await {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let empty_id = Arc::new(tokio::sync::Mutex::new(None));
+                        self.persist_final_execution(
+                            &empty_id,
+                            String::new(),
+                            Some("error".to_string()),
+                            1,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            (chrono::Utc::now().timestamp_millis() - started_at_ms).max(0),
+                            Some(err.to_string()),
+                        )
+                        .await;
+                        self.finish_turn_status(false, Some(err.to_string()));
+                        return Err(AcpPromptError::Other(err.to_string()));
+                    }
+                };
+                let fresh_sid = match self.ensure_session(&fresh_conn, &session_key).await {
+                    Ok(sid) => sid,
+                    Err(err) => {
+                        let empty_id = Arc::new(tokio::sync::Mutex::new(None));
+                        self.persist_final_execution(
+                            &empty_id,
+                            String::new(),
+                            Some("error".to_string()),
+                            1,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            (chrono::Utc::now().timestamp_millis() - started_at_ms).max(0),
+                            Some(err.to_string()),
+                        )
+                        .await;
+                        self.finish_turn_status(false, Some(err.to_string()));
+                        return Err(AcpPromptError::Other(err.to_string()));
+                    }
+                };
+                if let Ok(mut guard) = self.active_execution.write() {
+                    if let Some(ref mut exec) = *guard {
+                        exec.session_id = Some(fresh_sid.clone());
+                    }
+                }
                 if let Ok(mut turns) = fresh_conn.turns.lock() {
                     turns.insert(fresh_sid.clone(), TurnAccumulator::default());
                 }
@@ -1058,15 +1866,87 @@ impl AcpRuntime {
             }
             Err(e) => Err(e),
         };
+        let checkpoint_id: Arc<tokio::sync::Mutex<Option<i64>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
         let (conn, session_id, (req_id, mut rx)) = match send_res {
             Ok(triple) => triple,
             Err(e) => {
+                self.persist_final_execution(
+                    &checkpoint_id,
+                    String::new(),
+                    Some("error".to_string()),
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    (chrono::Utc::now().timestamp_millis() - started_at_ms).max(0),
+                    Some(e.to_string()),
+                )
+                .await;
                 self.finish_turn_status(false, Some(e.message.clone()));
                 if let Ok(mut turns) = conn.turns.lock() {
                     turns.remove(&session_id);
                 }
                 return Err(AcpPromptError::Other(e.to_string()));
             }
+        };
+
+        // Periodically checkpoint in-flight thinking & tool steps to transcripts.db so a crash
+        // mid-turn still preserves execution history (matching scribe's checkpoint pattern).
+        let checkpoint_task = if !input.message_guid.is_empty() {
+            let ck_exec = self.active_execution.clone();
+            let ck_path = self.transcripts_db_path.clone();
+            let ck_wd = self.working_dir.clone();
+            let ck_id = checkpoint_id.clone();
+            Some(tokio::spawn(async move {
+                let mut last_rev = 0u64;
+                let mut ticker =
+                    tokio::time::interval(Duration::from_secs(CHECKPOINT_INTERVAL_SECS));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    let snap = ck_exec.read().ok().and_then(|g| g.clone());
+                    let Some(exec) = snap else {
+                        break;
+                    };
+                    if exec.rev == last_rev {
+                        continue;
+                    }
+                    let rev = exec.rev;
+                    let duration_ms =
+                        (chrono::Utc::now().timestamp_millis() - exec.started_at_ms).max(0);
+                    let transcript = exec.to_transcript(
+                        &ck_wd,
+                        exec.live_reply.clone(),
+                        Some("in_progress".to_string()),
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        duration_ms,
+                        None,
+                    );
+                    let batch = exec.batch_guids.clone();
+                    let path = ck_path.clone();
+                    let mut id_guard = ck_id.lock().await;
+                    let existing = *id_guard;
+                    if let Ok(Ok(saved_id)) = tokio::task::spawn_blocking(move || {
+                        let db = TranscriptsDb::open(&path)?;
+                        db.upsert_transcript(existing, &transcript, &batch)
+                    })
+                    .await
+                    {
+                        *id_guard = Some(saved_id);
+                        last_rev = rev;
+                    }
+                }
+            }))
+        } else {
+            None
         };
 
         let progress_secs = self.config.progress_notice_secs;
@@ -1087,6 +1967,12 @@ impl AcpRuntime {
                             turn.progress_notice_sent = true;
                         }
                     }
+                    if let Ok(mut guard) = self.active_execution.write() {
+                        if let Some(ref mut exec) = *guard {
+                            exec.progress_notice_sent = true;
+                            exec.rev += 1;
+                        }
+                    }
                     if let Some(cb) = progress_cb.take() {
                         cb().await;
                     }
@@ -1095,6 +1981,9 @@ impl AcpRuntime {
                         Ok(Ok(res)) => res,
                         Ok(Err(_)) => Err(RpcError::transport("ACP response channel dropped")),
                         Err(_) => {
+                            if let Some(ref task) = checkpoint_task {
+                                task.abort();
+                            }
                             let _ = conn
                                 .notify("session/cancel", json!({ "sessionId": session_id }))
                                 .await;
@@ -1106,6 +1995,22 @@ impl AcpRuntime {
                                 "ACP turn timed out after {} seconds",
                                 hard_timeout_secs
                             );
+                            let duration_ms =
+                                (chrono::Utc::now().timestamp_millis() - started_at_ms).max(0);
+                            self.persist_final_execution(
+                                &checkpoint_id,
+                                String::new(),
+                                Some("timeout".to_string()),
+                                124,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                duration_ms,
+                                Some(msg.clone()),
+                            )
+                            .await;
                             self.finish_turn_status(false, Some(msg.clone()));
                             return Err(AcpPromptError::Timeout(msg));
                         }
@@ -1117,6 +2022,9 @@ impl AcpRuntime {
                 Ok(Ok(res)) => res,
                 Ok(Err(_)) => Err(RpcError::transport("ACP response channel dropped")),
                 Err(_) => {
+                    if let Some(ref task) = checkpoint_task {
+                        task.abort();
+                    }
                     let _ = conn
                         .notify("session/cancel", json!({ "sessionId": session_id }))
                         .await;
@@ -1125,11 +2033,31 @@ impl AcpRuntime {
                         turns.remove(&session_id);
                     }
                     let msg = format!("ACP turn timed out after {} seconds", hard_timeout_secs);
+                    let duration_ms =
+                        (chrono::Utc::now().timestamp_millis() - started_at_ms).max(0);
+                    self.persist_final_execution(
+                        &checkpoint_id,
+                        String::new(),
+                        Some("timeout".to_string()),
+                        124,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        duration_ms,
+                        Some(msg.clone()),
+                    )
+                    .await;
                     self.finish_turn_status(false, Some(msg.clone()));
                     return Err(AcpPromptError::Timeout(msg));
                 }
             }
         };
+
+        if let Some(task) = checkpoint_task {
+            task.abort();
+        }
 
         let acc = conn
             .turns
@@ -1137,6 +2065,7 @@ impl AcpRuntime {
             .ok()
             .and_then(|mut map| map.remove(&session_id))
             .unwrap_or_default();
+        let duration_ms = (chrono::Utc::now().timestamp_millis() - started_at_ms).max(0);
 
         match rpc_result {
             Ok(result_val) => {
@@ -1152,11 +2081,31 @@ impl AcpRuntime {
                 let output_tokens = usage
                     .and_then(|u| u.get("outputTokens"))
                     .and_then(|v| v.as_i64());
+                let thought_tokens = usage
+                    .and_then(|u| u.get("thoughtTokens"))
+                    .and_then(|v| v.as_i64());
+                let cached_read_tokens = usage
+                    .and_then(|u| u.get("cachedReadTokens"))
+                    .and_then(|v| v.as_i64());
                 let total_tokens = usage
                     .and_then(|u| u.get("totalTokens"))
                     .and_then(|v| v.as_i64());
 
                 if stop_reason == "cancelled" {
+                    self.persist_final_execution(
+                        &checkpoint_id,
+                        String::new(),
+                        Some("cancelled".to_string()),
+                        130,
+                        input_tokens,
+                        output_tokens,
+                        thought_tokens,
+                        cached_read_tokens,
+                        total_tokens,
+                        duration_ms,
+                        Some("Cancelled from admin panel".to_string()),
+                    )
+                    .await;
                     self.finish_turn_status(false, Some("Cancelled".to_string()));
                     return Err(AcpPromptError::Cancelled);
                 }
@@ -1164,22 +2113,67 @@ impl AcpRuntime {
                 match acc.finish() {
                     Ok(response_text) => {
                         if is_quota_error(&response_text) && response_text.len() < 400 {
+                            self.persist_final_execution(
+                                &checkpoint_id,
+                                response_text.clone(),
+                                Some("quota_limit".to_string()),
+                                1,
+                                input_tokens,
+                                output_tokens,
+                                thought_tokens,
+                                cached_read_tokens,
+                                total_tokens,
+                                duration_ms,
+                                Some(response_text.clone()),
+                            )
+                            .await;
                             self.finish_turn_status(false, Some(response_text.clone()));
                             return Err(AcpPromptError::QuotaLimit(response_text));
                         }
+                        let transcript_id = self
+                            .persist_final_execution(
+                                &checkpoint_id,
+                                response_text.clone(),
+                                Some(stop_reason.clone()),
+                                0,
+                                input_tokens,
+                                output_tokens,
+                                thought_tokens,
+                                cached_read_tokens,
+                                total_tokens,
+                                duration_ms,
+                                None,
+                            )
+                            .await;
                         self.finish_turn_status(true, None);
-                        // Check auto-compact threshold while idle right after delivering or here?
-                        // Note: we run compaction in maybe_auto_compact() called by main.rs AFTER sending the iMessage!
                         Ok(AcpTurnResult {
                             response_text,
                             session_id,
                             stop_reason,
                             input_tokens,
                             output_tokens,
+                            thought_tokens,
+                            cached_read_tokens,
                             total_tokens,
+                            duration_ms,
+                            transcript_id,
                         })
                     }
                     Err(e) => {
+                        self.persist_final_execution(
+                            &checkpoint_id,
+                            String::new(),
+                            Some(stop_reason),
+                            1,
+                            input_tokens,
+                            output_tokens,
+                            thought_tokens,
+                            cached_read_tokens,
+                            total_tokens,
+                            duration_ms,
+                            Some(e.clone()),
+                        )
+                        .await;
                         self.finish_turn_status(false, Some(e.clone()));
                         Err(AcpPromptError::Other(e))
                     }
@@ -1187,6 +2181,25 @@ impl AcpRuntime {
             }
             Err(rpc_err) => {
                 let msg = rpc_err.message.clone();
+                let stop_reason = if is_quota_error(&msg) {
+                    "quota_limit"
+                } else {
+                    "error"
+                };
+                self.persist_final_execution(
+                    &checkpoint_id,
+                    String::new(),
+                    Some(stop_reason.to_string()),
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    duration_ms,
+                    Some(msg.clone()),
+                )
+                .await;
                 self.finish_turn_status(false, Some(msg.clone()));
                 if rpc_err.transport {
                     // Drop dead connection so next turn respawns cleanly.
@@ -1262,6 +2275,9 @@ impl AcpRuntime {
     }
 
     fn finish_turn_status(&self, succeeded: bool, err: Option<String>) {
+        if let Ok(mut guard) = self.active_execution.write() {
+            *guard = None;
+        }
         if let Ok(mut st) = self.status.write() {
             st.active_turn = None;
             if succeeded {
@@ -1297,7 +2313,13 @@ impl AcpRuntime {
         }
         self.loaded_sessions.lock().await.clear();
 
-        let conn = AcpConn::spawn(&self.config, &self.working_dir, self.status.clone()).await?;
+        let conn = AcpConn::spawn(
+            &self.config,
+            &self.working_dir,
+            self.status.clone(),
+            self.active_execution.clone(),
+        )
+        .await?;
         let init_res = conn
             .call(
                 "initialize",
@@ -1532,6 +2554,8 @@ mod tests {
             pdf_path.to_string_lossy().to_string(),
         ];
         let blocks = build_prompt_blocks(&PromptInput {
+            message_guid: "m-img",
+            batch_guids: &[],
             chat_guid: "iMessage;-;+15551234567",
             sender: "+15551234567",
             sender_name: Some("Alice"),
@@ -1576,6 +2600,8 @@ mod tests {
             attachments: vec![],
         }];
         let blocks = build_prompt_blocks(&PromptInput {
+            message_guid: "m-hist",
+            batch_guids: &[],
             chat_guid: "iMessage;-;+15551234567",
             sender: "+15551234567",
             sender_name: Some("Alice"),
@@ -1597,6 +2623,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mock_script = dir.join("mock_acp.py");
         let db_path = dir.join("messages.db");
+        let transcripts_path = dir.join("transcripts.db");
         let state_file = dir.join("state.json");
 
         std::fs::write(
@@ -1637,14 +2664,14 @@ for line in sys.stdin:
         sid = params["sessionId"]
         state["sessions"][sid]["turns"] += 1
         state_path.write_text(json.dumps(state))
-        # Emit thought, pre-tool narration, tool call, final text, usage update
-        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}})
+        # Emit thought, pre-tool narration, tool call with args/output, final text, usage update
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking system state."}}}})
         send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Checking..."}}}})
-        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"t1","name":"run_command","title":"echo hi","status":"in_progress"}}})
-        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"t1","name":"run_command","kind":"execute","title":"echo hi","args":{"CommandLine":"echo hi","toolSummary":"Echo hi"},"rawInput":{"CommandLine":"echo hi","toolSummary":"Echo hi"},"status":"in_progress"}}})
+        send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","name":"run_command","status":"completed","rawOutput":{"output":"hi\n","exit_code":0},"content":[{"type":"content","content":{"type":"text","text":"hi\n"}}]}}})
         send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":f"Reply #{state['sessions'][sid]['turns']}"}}}})
         send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"usage_update","used":42000,"size":1048576}}})
-        send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110}}})
+        send({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"thoughtTokens":25,"cachedReadTokens":50,"totalTokens":135}}})
 "#,
         )
         .unwrap();
@@ -1671,12 +2698,23 @@ for line in sys.stdin:
             cfg.model.clone(),
             &cfg.session_mode,
         )));
-        let rt1 = AcpRuntime::new(cfg.clone(), dir.clone(), db_path.clone(), status1.clone());
+        let active1: SharedActiveExecution = Arc::new(RwLock::new(None));
+        let rt1 = AcpRuntime::new(
+            cfg.clone(),
+            dir.clone(),
+            db_path.clone(),
+            transcripts_path.clone(),
+            status1.clone(),
+            active1.clone(),
+        );
         rt1.start().await.unwrap();
 
+        let batch1 = vec!["msg-1".to_string(), "msg-1b".to_string()];
         let res1 = rt1
             .execute_turn(
                 PromptInput {
+                    message_guid: "msg-1",
+                    batch_guids: &batch1,
                     chat_guid: "chat-1",
                     sender: "+15550001111",
                     sender_name: Some("Alice"),
@@ -1691,11 +2729,46 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(res1.response_text, "Reply #1");
         assert_eq!(res1.session_id, "sess-1");
+        assert_eq!(res1.thought_tokens, Some(25));
+        assert_eq!(res1.cached_read_tokens, Some(50));
+        assert!(res1.transcript_id.is_some());
         {
             let st = status1.read().unwrap();
             assert_eq!(st.active_model.as_deref(), Some("gemini-4-neon-medium"));
             assert_eq!(st.context_used, Some(42000));
             assert_eq!(st.turns_completed, 1);
+            assert!(active1.read().unwrap().is_none());
+        }
+        // Verify full execution details persisted to transcripts.db for both batched GUIDs.
+        {
+            let tdb = TranscriptsDb::open(&transcripts_path).unwrap();
+            let tr = tdb.get_transcript_by_message_guid("msg-1b").unwrap().unwrap();
+            assert_eq!(tr.backend.as_deref(), Some("acp"));
+            assert_eq!(tr.claude_model.as_deref(), Some("gemini-4-neon-medium"));
+            assert_eq!(tr.stop_reason.as_deref(), Some("end_turn"));
+            assert_eq!(tr.tool_calls_count, Some(1));
+            assert_eq!(tr.thought_tokens, Some(25));
+            assert_eq!(tr.cached_read_tokens, Some(50));
+            assert_eq!(tr.context_used, Some(42000));
+            let thinking = tr.thinking.as_deref().unwrap();
+            assert!(thinking.contains("Checking system state."));
+            assert!(thinking.contains("• run_command: Echo hi"));
+            let steps: Vec<ExecutionStep> =
+                serde_json::from_str(tr.steps_json.as_deref().unwrap()).unwrap();
+            assert_eq!(steps.len(), 3); // Thought, intermediate Message, ToolCall
+            assert!(matches!(steps[0], ExecutionStep::Thought { .. }));
+            assert!(matches!(steps[1], ExecutionStep::Message { intermediate: true, .. }));
+            match &steps[2] {
+                ExecutionStep::ToolCall { name, summary, input, output, exit_code, status, .. } => {
+                    assert_eq!(name, "run_command");
+                    assert_eq!(summary.as_deref(), Some("Echo hi"));
+                    assert!(input.as_deref().unwrap().contains("echo hi"));
+                    assert_eq!(output.as_deref(), Some("hi\n"));
+                    assert_eq!(*exit_code, Some(0));
+                    assert_eq!(status, "completed");
+                }
+                other => panic!("expected ToolCall step, got {other:?}"),
+            }
         }
         rt1.shutdown().await;
 
@@ -1705,11 +2778,15 @@ for line in sys.stdin:
             cfg.model.clone(),
             &cfg.session_mode,
         )));
-        let rt2 = AcpRuntime::new(cfg, dir.clone(), db_path, status2);
+        let active2: SharedActiveExecution = Arc::new(RwLock::new(None));
+        let rt2 = AcpRuntime::new(cfg, dir.clone(), db_path, transcripts_path, status2, active2);
         rt2.start().await.unwrap();
+        let batch2 = vec!["msg-2".to_string()];
         let res2 = rt2
             .execute_turn(
                 PromptInput {
+                    message_guid: "msg-2",
+                    batch_guids: &batch2,
                     chat_guid: "chat-1",
                     sender: "+15550001111",
                     sender_name: Some("Alice"),
@@ -1741,6 +2818,7 @@ for line in sys.stdin:
         std::fs::create_dir_all(&dir).unwrap();
         let mock_script = dir.join("mock_cancel.py");
         let db_path = dir.join("messages.db");
+        let transcripts_path = dir.join("transcripts.db");
         let compact_flag = dir.join("compacted.txt");
 
         std::fs::write(
@@ -1813,15 +2891,26 @@ for line in sys.stdin:
             cfg.model.clone(),
             &cfg.session_mode,
         )));
-        let rt = AcpRuntime::new(cfg, dir.clone(), db_path, status.clone());
+        let active_exec: SharedActiveExecution = Arc::new(RwLock::new(None));
+        let rt = AcpRuntime::new(
+            cfg,
+            dir.clone(),
+            db_path,
+            transcripts_path.clone(),
+            status.clone(),
+            active_exec.clone(),
+        );
         rt.start().await.unwrap();
 
         // Spawn a turn that blocks until cancelled; cancel it from another task.
         let rt_turn = rt.clone();
         let turn_handle = tokio::spawn(async move {
+            let batch = vec!["msg-cancel".to_string()];
             rt_turn
                 .execute_turn(
                     PromptInput {
+                        message_guid: "msg-cancel",
+                        batch_guids: &batch,
                         chat_guid: "chat-1",
                         sender: "+15550001111",
                         sender_name: Some("Alice"),
@@ -1849,14 +2938,34 @@ for line in sys.stdin:
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        // Live execution should be populated with the in-progress tool call!
+        {
+            let live = active_exec.read().unwrap();
+            let exec = live.as_ref().expect("active_execution should be populated while running");
+            assert_eq!(exec.message_guid, "msg-cancel");
+            assert_eq!(exec.tool_calls_count, 1);
+            assert!(exec.thinking.contains("run_command: sleep 60"));
+        }
         assert!(rt.cancel_active_turn().await.unwrap());
         let turn_res = turn_handle.await.unwrap();
         assert!(matches!(turn_res, Err(AcpPromptError::Cancelled)));
 
+        // Even a cancelled turn persists its execution trace to transcripts.db!
+        {
+            let tdb = TranscriptsDb::open(&transcripts_path).unwrap();
+            let tr = tdb.get_transcript_by_message_guid("msg-cancel").unwrap().unwrap();
+            assert_eq!(tr.stop_reason.as_deref(), Some("cancelled"));
+            assert_eq!(tr.tool_calls_count, Some(1));
+            assert!(tr.thinking.as_deref().unwrap().contains("run_command: sleep 60"));
+        }
+
         // Next turn pushes usage to 80% -> maybe_auto_compact triggers /compact.
+        let ok_batch = vec!["msg-ok".to_string()];
         let ok_res = rt
             .execute_turn(
                 PromptInput {
+                    message_guid: "msg-ok",
+                    batch_guids: &ok_batch,
                     chat_guid: "chat-1",
                     sender: "+15550001111",
                     sender_name: Some("Alice"),

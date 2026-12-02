@@ -108,6 +108,26 @@ fn extract_reply(output: &str, id: &str) -> std::result::Result<String, String> 
     Ok(body)
 }
 
+/// Extract pre-reply pane trace between `[/CMD-id]` and `[REPLY-id]` for TMUX transcripts.
+fn extract_tmux_thinking(output: &str, id: &str) -> Option<String> {
+    let cmd_close = format!("[/CMD-{}]", id);
+    let reply_open = format!("[REPLY-{}]", id);
+    let after_cmd = match output.rfind(&cmd_close) {
+        Some(pos) => &output[pos + cmd_close.len()..],
+        None => output,
+    };
+    let before_reply = match after_cmd.rfind(&reply_open) {
+        Some(pos) => &after_cmd[..pos],
+        None => after_cmd,
+    };
+    let trimmed = before_reply.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Initialize logging
@@ -224,6 +244,8 @@ async fn main() -> Result<()> {
         },
     ));
 
+    let active_execution: acp::SharedActiveExecution = Arc::new(std::sync::RwLock::new(None));
+
     let acp_runtime = if let Some(ref ac) = acp_config {
         let working_dir = ac
             .working_dir
@@ -233,7 +255,9 @@ async fn main() -> Result<()> {
             ac.clone(),
             working_dir.clone(),
             config.database.path.clone(),
+            transcripts_db_path.clone(),
             live_status.clone(),
+            active_execution.clone(),
         );
         info!(
             "ACP mode enabled (binary: {}, model: {:?}, session_mode: {}, cwd: {:?})",
@@ -370,7 +394,9 @@ async fn main() -> Result<()> {
         let web_config = config.web_server.clone().unwrap_or_default();
         let state = web::AppState {
             db_path: config.database.path.clone(),
+            transcripts_db_path: transcripts_db_path.clone(),
             live_status: live_status.clone(),
+            active_execution: active_execution.clone(),
             acp: acp_runtime.clone(),
         };
         let host = web_config.host.clone();
@@ -667,6 +693,7 @@ async fn main() -> Result<()> {
         let mut queued_reply_id = None;
         let mut acp_completed_session: Option<String> = None;
         let mut cancelled_by_operator = false;
+        let mut recorded_transcript_id: Option<i64> = None;
 
         // Execute command via ACP, tmux, or Claude depending on configuration
         let execution_result = if let Some(ref rt) = acp_runtime {
@@ -688,6 +715,8 @@ async fn main() -> Result<()> {
             match rt
                 .execute_turn(
                     acp::PromptInput {
+                        message_guid: &msg.guid,
+                        batch_guids: &batch_guids,
                         chat_guid: &msg.chat_guid,
                         sender: &msg.sender,
                         sender_name: from_name.as_deref(),
@@ -710,13 +739,16 @@ async fn main() -> Result<()> {
             {
                 Ok(res) => {
                     info!(
-                        "ACP: Turn finished ({}, {} chars, tokens in={:?} out={:?} total={:?})",
+                        "ACP: Turn finished ({}, {} chars, {}ms, tokens in={:?} out={:?} thought={:?} total={:?})",
                         res.stop_reason,
                         res.response_text.len(),
+                        res.duration_ms,
                         res.input_tokens,
                         res.output_tokens,
+                        res.thought_tokens,
                         res.total_tokens
                     );
+                    recorded_transcript_id = res.transcript_id;
                     let outbox_id = uuid::Uuid::new_v4().simple().to_string();
                     if let Err(e) = recovery::register(
                         &db,
@@ -745,7 +777,33 @@ async fn main() -> Result<()> {
                     let session_id = db.get_session_for_chat(&msg.chat_guid).ok().flatten();
                     let prompt = invoker.build_prompt(&msg, &history, &attachment_paths);
                     match invoker.invoke(&prompt, session_id.as_deref()).await {
-                        Ok(result) => Ok((result.response_text, result.session_id)),
+                        Ok(result) => {
+                            let tr = Transcript {
+                                message_guid: msg.guid.clone(),
+                                chat_guid: msg.chat_guid.clone(),
+                                session_id: result.session_id.clone(),
+                                prompt_sent: prompt,
+                                raw_stdout: result.raw_stdout,
+                                raw_stderr: (!result.raw_stderr.is_empty()).then_some(result.raw_stderr),
+                                exit_code: result.exit_code,
+                                messages_json: result.messages_json,
+                                tool_calls_json: result.tool_calls_json,
+                                cost_usd: result.cost_usd,
+                                input_tokens: result.input_tokens,
+                                output_tokens: result.output_tokens,
+                                claude_model: result.model,
+                                working_dir: config.claude.working_dir.to_string_lossy().to_string(),
+                                duration_ms: result.duration_ms,
+                                created_at: chrono::Utc::now().timestamp_millis(),
+                                backend: Some("claude".to_string()),
+                                stop_reason: Some("end_turn".to_string()),
+                                ..Default::default()
+                            };
+                            recorded_transcript_id = transcripts_db
+                                .upsert_transcript(None, &tr, &batch_guids)
+                                .ok();
+                            Ok((result.response_text, result.session_id))
+                        }
                         Err(e) => Err(format!("ACP quota hit and Claude fallback failed: {e}")),
                     }
                 }
@@ -790,10 +848,11 @@ async fn main() -> Result<()> {
                 info!("TMUX: Sending wrapped command with ID: {} (from={}, name={:?}, {} attachment(s), link={})",
                     id, msg.sender, from_name, attachment_paths.len(), link.is_some());
 
-                match crate::tmux::execute_command(tc, &wrapped).await {
+                let tmux_started = chrono::Utc::now().timestamp_millis();
+                let tmux_raw = match crate::tmux::execute_command(tc, &wrapped).await {
                     Ok(output) => {
                         info!("TMUX: Raw output received, {} chars", output.len());
-                        extract_reply(&output, &id).map(|c| (c, None::<String>))
+                        Ok(output)
                     }
                     Err(e) => {
                         // Primary wait (timeout_secs) elapsed without a reply. Notify the
@@ -821,13 +880,58 @@ async fn main() -> Result<()> {
                         {
                             Ok(output) => {
                                 info!("TMUX: Reply for {} arrived during extended wait", id);
-                                extract_reply(&output, &id).map(|c| (c, None::<String>))
+                                Ok(output)
                             }
                             Err(e2) => {
                                 warn!("TMUX foreground wait ended for {}; background recovery will keep checking: {}", id, e2);
                                 Err(format!("Waiting for a late reply; checking every five minutes: {}", e2))
                             }
                         }
+                    }
+                };
+                let tmux_duration = (chrono::Utc::now().timestamp_millis() - tmux_started).max(0);
+                match tmux_raw {
+                    Ok(output) => {
+                        let parsed = extract_reply(&output, &id);
+                        let thinking = extract_tmux_thinking(&output, &id);
+                        let tr = Transcript {
+                            message_guid: msg.guid.clone(),
+                            chat_guid: msg.chat_guid.clone(),
+                            prompt_sent: wrapped,
+                            raw_stdout: output,
+                            exit_code: if parsed.is_ok() { 0 } else { 1 },
+                            claude_model: tc.restart_command.clone(),
+                            working_dir: config.claude.working_dir.to_string_lossy().to_string(),
+                            duration_ms: tmux_duration,
+                            created_at: tmux_started,
+                            backend: Some("tmux".to_string()),
+                            thinking,
+                            stop_reason: Some(if parsed.is_ok() { "end_turn" } else { "error" }.to_string()),
+                            error_text: parsed.as_ref().err().cloned(),
+                            ..Default::default()
+                        };
+                        recorded_transcript_id = transcripts_db
+                            .upsert_transcript(None, &tr, &batch_guids)
+                            .ok();
+                        parsed.map(|c| (c, None::<String>))
+                    }
+                    Err(err_msg) => {
+                        let tr = Transcript {
+                            message_guid: msg.guid.clone(),
+                            chat_guid: msg.chat_guid.clone(),
+                            prompt_sent: wrapped,
+                            exit_code: 124,
+                            claude_model: tc.restart_command.clone(),
+                            working_dir: config.claude.working_dir.to_string_lossy().to_string(),
+                            duration_ms: tmux_duration,
+                            created_at: tmux_started,
+                            backend: Some("tmux".to_string()),
+                            stop_reason: Some("timeout".to_string()),
+                            error_text: Some(err_msg.clone()),
+                            ..Default::default()
+                        };
+                        let _ = transcripts_db.upsert_transcript(None, &tr, &batch_guids);
+                        Err(err_msg)
                     }
                 }
             } else {
@@ -845,57 +949,62 @@ async fn main() -> Result<()> {
 
             // Build prompt and invoke Claude (attachments already downloaded above).
             let prompt = invoker.build_prompt(&msg, &history, &attachment_paths);
+            let started = chrono::Utc::now().timestamp_millis();
 
             match invoker.invoke(&prompt, session_id.as_deref()).await {
-                Ok(result) => Ok((result.response_text, result.session_id)),
-                Err(e) => Err(e.to_string()),
+                Ok(result) => {
+                    let tr = Transcript {
+                        message_guid: msg.guid.clone(),
+                        chat_guid: msg.chat_guid.clone(),
+                        session_id: result.session_id.clone(),
+                        prompt_sent: prompt,
+                        raw_stdout: result.raw_stdout,
+                        raw_stderr: (!result.raw_stderr.is_empty()).then_some(result.raw_stderr),
+                        exit_code: result.exit_code,
+                        messages_json: result.messages_json,
+                        tool_calls_json: result.tool_calls_json,
+                        cost_usd: result.cost_usd,
+                        input_tokens: result.input_tokens,
+                        output_tokens: result.output_tokens,
+                        claude_model: result.model,
+                        working_dir: config.claude.working_dir.to_string_lossy().to_string(),
+                        duration_ms: result.duration_ms,
+                        created_at: started,
+                        backend: Some("claude".to_string()),
+                        stop_reason: Some("end_turn".to_string()),
+                        ..Default::default()
+                    };
+                    recorded_transcript_id = transcripts_db
+                        .upsert_transcript(None, &tr, &batch_guids)
+                        .ok();
+                    Ok((result.response_text, result.session_id))
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    let tr = Transcript {
+                        message_guid: msg.guid.clone(),
+                        chat_guid: msg.chat_guid.clone(),
+                        session_id,
+                        prompt_sent: prompt,
+                        exit_code: 1,
+                        working_dir: config.claude.working_dir.to_string_lossy().to_string(),
+                        duration_ms: (chrono::Utc::now().timestamp_millis() - started).max(0),
+                        created_at: started,
+                        backend: Some("claude".to_string()),
+                        stop_reason: Some("error".to_string()),
+                        error_text: Some(err_str.clone()),
+                        ..Default::default()
+                    };
+                    let _ = transcripts_db.upsert_transcript(None, &tr, &batch_guids);
+                    Err(err_str)
+                }
             }
         };
 
         match execution_result {
             Ok((response_text, session_id_opt)) => {
                 info!("Message execution succeeded, response: {} chars", response_text.len());
-                // Store/track transcript (varies by mode)
-                let transcript_id: Option<i64> = if !use_tmux && !use_acp {
-                    // Store transcript only in Claude mode
-                    let transcript = Transcript {
-                        id: None,
-                        message_guid: msg.guid.clone(),
-                        chat_guid: msg.chat_guid.clone(),
-                        session_id: session_id_opt.clone(),
-                        prompt_sent: String::new(), // Would be filled from Claude result in full mode
-                        raw_stdout: String::new(),
-                        raw_stderr: None,
-                        exit_code: 0,
-                        messages_json: None,
-                        tool_calls_json: None,
-                        cost_usd: None,
-                        input_tokens: None,
-                        output_tokens: None,
-                        claude_model: None,
-                        working_dir: config
-                            .claude
-                            .working_dir
-                            .to_string_lossy()
-                            .to_string(),
-                        duration_ms: 0,
-                        created_at: chrono::Utc::now().timestamp_millis(),
-                    };
-
-                    match transcripts_db.insert_transcript(&transcript) {
-                        Ok(id) => {
-                            debug!("Stored transcript with id {}", id);
-                            Some(id)
-                        }
-                        Err(e) => {
-                            warn!("Failed to store transcript: {}", e);
-                            None
-                        }
-                    }
-                } else {
-                    // TMUX / ACP modes: conversation persisted natively by agent
-                    None
-                };
+                let transcript_id = recorded_transcript_id;
 
                 // Send response
                 info!("Sending response via iMessage: {} chars", response_text.len());
